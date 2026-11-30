@@ -1,5 +1,7 @@
 # Pro Type Ultra for macOS
 
+[![CI](https://github.com/jjohn49/mac-razer-type-pto-ultra-driver/actions/workflows/ci.yml/badge.svg)](https://github.com/jjohn49/mac-razer-type-pto-ultra-driver/actions/workflows/ci.yml)
+
 A native settings app, background service, and hardware CLI for the Razer Pro Type
 Ultra. Built for Apple Silicon; developed on macOS 27 with Xcode 27. This is
 independent software, not an official Razer driver. See [PLAN.md](PLAN.md) for the
