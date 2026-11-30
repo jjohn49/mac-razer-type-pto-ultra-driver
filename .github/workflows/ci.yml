@@ -1,0 +1,128 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    # An explicit bash shell adds -o pipefail, so `make … | tee` still fails the step.
+    shell: bash
+
+env:
+  # The project is developed with Xcode 27.2. The xcode-27 image defaults to 27.1,
+  # so select 27.2 explicitly. (No effect on the Linux lint job.)
+  DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: ShellCheck
+        run: shellcheck scripts/*.sh
+
+      - name: actionlint
+        uses: docker://rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+        with:
+          args: -color
+
+  test:
+    name: Tests
+    runs-on: xcode-27
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Show toolchain
+        run: xcodebuild -version && swift --version
+
+      - name: Build package and tests with warnings as errors
+        run: swift build --build-tests -Xswiftc -warnings-as-errors --scratch-path .build-strict
+
+      - name: make test
+        run: make test
+
+  sanitizers:
+    name: Sanitizer (${{ matrix.sanitizer }})
+    runs-on: xcode-27
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer: [thread, address]
+    env:
+      TSAN_OPTIONS: halt_on_error=1
+      UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Swift tests under the ${{ matrix.sanitizer }} sanitizer
+        run: swift test --sanitize=${{ matrix.sanitizer }}
+
+      - name: Bridge protocol tests under ASan and UBSan
+        if: matrix.sanitizer == 'address'
+        run: |
+          mkdir -p build
+          clang++ -std=c++23 -Wall -Wextra -Werror -g -fno-omit-frame-pointer \
+            -fsanitize=address,undefined -fno-sanitize-recover=all \
+            Tests/BridgeTests/protocol_tests.cpp -o build/bridge-protocol-tests-asan
+          ./build/bridge-protocol-tests-asan
+
+  build:
+    name: Build app
+    runs-on: xcode-27
+    timeout-minutes: 30
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      # The pinned Karabiner virtual-HID checkout. bootstrap.sh holds the revision and
+      # the installer checksum and re-verifies both, so it is the cache key.
+      - name: Cache virtual-HID sources
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .deps
+          key: virtualhid-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/bootstrap.sh') }}
+
+      # Runners have no signing identity, so sign ad hoc. assemble-app.sh still runs
+      # plutil -lint and codesign --verify --deep --strict on the result.
+      - name: make build (ad-hoc signed)
+        run: make build SIGN_IDENTITY=- 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      # Covers what the strict package build in the Tests job does not: the SwiftUI
+      # app target (built by xcodebuild) and the C++ output bridge.
+      - name: Fail on compiler warnings
+        run: |
+          if grep -E '^/[^:]+:[0-9]+:[0-9]+: warning: ' "$RUNNER_TEMP/build.log"; then
+            echo "::error::The build produced compiler warnings (listed above)."
+            exit 1
+          fi
+
+      - name: Smoke-test the bundled CLI
+        run: build/DerivedData/Build/Products/Release/ProTypeUltra.app/Contents/Library/Helpers/protype help
