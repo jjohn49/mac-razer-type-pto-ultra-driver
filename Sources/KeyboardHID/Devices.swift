@@ -136,6 +136,18 @@ public struct HardwareSnapshot: Codable, Sendable {
     public var readings: [String:String] = [:]
     public var errors: [String:String] = [:]
     public init() {}
+
+    public func merging(_ update: HardwareSnapshot) -> HardwareSnapshot {
+        var merged = self
+        for (key, value) in update.readings {
+            merged.readings[key] = value
+            merged.errors.removeValue(forKey: key)
+        }
+        for (key, value) in update.errors {
+            merged.errors[key] = value
+        }
+        return merged
+    }
 }
 public enum Hardware {
     /// Prefers the helper when it is running and has the keyboard; otherwise talks
@@ -152,10 +164,26 @@ public enum Hardware {
         return RazerSession(transport:transport, wireless:transport.wireless)
     }
     public static func read(deviceID: String?) throws -> HardwareSnapshot {
-        let session = try session(deviceID:deviceID)
+        try read(deviceID: deviceID, commands: [
+            ("Firmware", .firmware),
+            ("Mode", .mode),
+            ("Brightness (raw)", .brightness),
+            ("Battery (raw, unvalidated)", .battery),
+            ("Charging", .charging),
+            ("Idle seconds", .idle)
+        ])
+    }
+    /// Lightweight background poll for menu-bar status (2 commands instead of 6).
+    public static func readBattery(deviceID: String?) throws -> HardwareSnapshot {
+        try read(deviceID: deviceID, commands: [
+            ("Battery (raw, unvalidated)", .battery),
+            ("Charging", .charging)
+        ])
+    }
+    private static func read(deviceID: String?, commands: [(String, RazerCommand)]) throws -> HardwareSnapshot {
+        let session = try session(deviceID: deviceID)
         var snapshot = HardwareSnapshot()
-        let commands: [(String,RazerCommand)] = [("Firmware",.firmware),("Mode",.mode),("Brightness (raw)",.brightness),("Battery (raw, unvalidated)",.battery),("Charging",.charging),("Idle seconds",.idle)]
-        for (name,command) in commands {
+        for (name, command) in commands {
             do {
                 let args = try session.perform(command)
                 switch name {

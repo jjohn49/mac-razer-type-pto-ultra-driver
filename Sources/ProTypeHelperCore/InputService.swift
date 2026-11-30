@@ -73,6 +73,7 @@ public final class InputService {
 
     public func start() throws {
         configuration = ConfigurationStore.load()
+        HelperLog.service.info("Helper starting: remappingEnabled=\(self.configuration.enabled) peerVerification=\(PeerIdentity.enforced)")
         lighting.update(configuration.settings.lighting)
         lighting.start()
         emit(engine.setProfile(desiredProfile()))
@@ -86,6 +87,7 @@ public final class InputService {
         let executable = Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])
         let path = executable.deletingLastPathComponent().appendingPathComponent("protype-output")
         guard PeerIdentity.verifyStaticBinary(at: path, identifier: PeerIdentity.Role.output.rawValue) else {
+            HelperLog.output.error("Virtual output failed binary verification at \(path.path, privacy: .public)")
             throw RazerError.unavailable("Virtual output failed binary verification")
         }
 
@@ -131,9 +133,11 @@ public final class InputService {
             let line = String(replyBuffer[..<newline])
             replyBuffer.removeSubrange(...newline)
             if line == "READY", outputWriter?.isOpen == true {
+                HelperLog.output.info("Virtual output bridge reported READY")
                 ready = true
                 if !capturing { status = configuration.enabled ? "Virtual output ready" : "Remapping is off" }
             } else if outputWriter?.isOpen == true {
+                HelperLog.output.warning("Virtual output bridge reported: \(line, privacy: .public)")
                 ready = false
                 stop(line)
             }
@@ -143,6 +147,7 @@ public final class InputService {
 
     private func outputExited() {
         if now - outputStarted >= 30 { respawnDelay = 0.5 }
+        HelperLog.output.warning("Virtual output bridge exited; scheduling respawn in \(self.respawnDelay, format: .fixed(precision: 1))s")
         output = nil
         outputReplies?.readabilityHandler = nil
         outputReplies = nil
@@ -160,6 +165,7 @@ public final class InputService {
             guard let self, !self.shuttingDown, self.output == nil else { return }
             do { try self.startOutput() }
             catch {
+                HelperLog.output.error("Virtual output respawn failed: \(error.localizedDescription, privacy: .public)")
                 self.status = error.localizedDescription
                 self.scheduleRespawn()
             }
@@ -181,6 +187,7 @@ public final class InputService {
             case .canSleep, .willSleep:
                 IOAllowPowerChange(service.powerConnection, Int(bitPattern: argument))
             case .didWake:
+                HelperLog.service.info("System wake received; resetting HID watchers and lighting")
                 service.lastDeviceScan = -10
                 service.lastWatchDiscovery = -10
                 service.lastDiscovery = -10
@@ -373,6 +380,7 @@ public final class InputService {
         for d in interfaces {
             let opened = IOHIDDeviceOpen(d, IOOptionBits(kIOHIDOptionsTypeSeizeDevice))
             guard opened == kIOReturnSuccess else {
+                HelperLog.service.error("Capture open failed on \(chosen.id, privacy: .public): 0x\(String(format: "%08X", opened), privacy: .public)")
                 if opened == kIOReturnNotPermitted { captureDenied = true; requestPermissions() }
                 stop(opened == kIOReturnNotPermitted ? "Allow Pro Type Ultra Helper in System Settings → Privacy & Security → Accessibility" : String(format: "Cannot capture the keyboard (0x%08X)", opened))
                 return
@@ -382,11 +390,18 @@ public final class InputService {
             IOHIDDeviceRegisterInputValueCallback(d, { context, result, _, value in
                 guard let context else { return }
                 let service = Unmanaged<InputService>.fromOpaque(context).takeUnretainedValue()
-                guard result == kIOReturnSuccess else { service.stop("Input device error"); return }
+                guard result == kIOReturnSuccess else {
+                    HelperLog.service.error("Input callback error: 0x\(String(format: "%08X", result), privacy: .public)")
+                    service.stop("Input device error")
+                    return
+                }
                 service.inputValue(value)
             }, context)
             IOHIDDeviceRegisterRemovalCallback(d, { context, _, _ in
-                if let context { Unmanaged<InputService>.fromOpaque(context).takeUnretainedValue().stop("Keyboard disconnected") }
+                if let context {
+                    HelperLog.service.info("Captured keyboard removed")
+                    Unmanaged<InputService>.fromOpaque(context).takeUnretainedValue().stop("Keyboard disconnected")
+                }
             }, context)
             IOHIDDeviceScheduleWithRunLoop(d, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
         }
@@ -394,9 +409,11 @@ public final class InputService {
         closeActivityWatch()
         deviceLabel = chosen.label
         status = "Active on \(chosen.label)"
+        HelperLog.service.info("Capture active on \(chosen.id, privacy: .public) (\(self.devices.count) interfaces)")
     }
 
     private func stop(_ reason: String) {
+        if capturing { HelperLog.service.info("Stopping capture: \(reason, privacy: .public)") }
         let releases = engine.reset()
         emit(releases)
         if capturing || !releases.isEmpty { write("R") }

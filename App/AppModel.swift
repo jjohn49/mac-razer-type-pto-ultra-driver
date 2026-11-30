@@ -35,7 +35,7 @@ import KeyboardHID
     private var lastHelperDeviceID: String?
     private var lastDeviceRefresh = -5.0
     private var hardwareDeviceID: String?
-    private var lastHardwareAttempt = -180.0
+    private var lastHardwareAttempt: Double?
     private var hardwareReadPending = false
     private var pushPending = false
     private var lastPushCompleted = -10.0
@@ -211,7 +211,7 @@ import KeyboardHID
             if helper != reply { helper = reply }
             if helperError != nil { helperError = nil }
             if connected || reply.deviceID != lastHelperDeviceID {
-                lastHardwareAttempt = -180
+                lastHardwareAttempt = nil
                 lastHelperDeviceID = reply.deviceID
                 refreshDevices()
             }
@@ -237,35 +237,56 @@ import KeyboardHID
             hardwareDeviceID = id
             snapshot = HardwareSnapshot()
             snapshotDate = nil
-            lastHardwareAttempt = -180
+            lastHardwareAttempt = nil
         }
-        guard id != nil, helper?.hardwareAvailable == true || HIDDevices.permissionGranted() else { return }
+        guard let id, helper?.hardwareAvailable == true || HIDDevices.permissionGranted() else { return }
         if force {
             readHardware()
-        } else if !busy && ProcessInfo.processInfo.systemUptime - lastHardwareAttempt >= 180 {
-            readHardware()
+            return
+        }
+        let idle = max(0, CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown))
+        let kind = HardwarePollPolicy.nextPoll(
+            now: ProcessInfo.processInfo.systemUptime,
+            lastAttempt: lastHardwareAttempt,
+            hasSnapshot: snapshotDate != nil,
+            wireless: HIDDevices.isReceiver(deviceID: id),
+            idleSeconds: idle,
+            busy: busy,
+            force: false
+        )
+        switch kind {
+        case .none: break
+        case .full: readHardware()
+        case .batteryOnly: readHardware(batteryOnly: true)
         }
     }
 
     /// Reads over the control interface, which the helper never seizes, so
     /// remapping continues meanwhile.
-    func readHardware() {
-        guard !busy else { hardwareReadPending = true; return }
+    func readHardware(batteryOnly: Bool = false) {
+        guard !busy else {
+            if !batteryOnly { hardwareReadPending = true }
+            return
+        }
         busy = true
         lastHardwareAttempt = ProcessInfo.processInfo.systemUptime
         let id = automaticDevice?.id
         hardwareQueue.async { [weak self] in
-            let result = Result { try Hardware.read(deviceID: id) }
+            let result = Result {
+                batteryOnly ? try Hardware.readBattery(deviceID: id) : try Hardware.read(deviceID: id)
+            }
             DispatchQueue.main.async {
                 guard let self else { return }
                 defer { self.finishHardwareOperation() }
                 guard id == self.automaticDevice?.id else { return }
                 switch result {
-                case .success(let snapshot):
-                    self.snapshot = snapshot; self.snapshotDate = Date()
+                case .success(let partial):
+                    self.snapshot = batteryOnly ? self.snapshot.merging(partial) : partial
+                    self.snapshotDate = Date()
                     // Until the user touches lighting, mirror the keyboard's own brightness.
-                    if !self.settings.lighting.managed, let raw = snapshot.readings["Brightness (raw)"], let value = UInt8(raw) { self.settings.lighting.brightness = value }
-                case .failure(let error): self.message = error.localizedDescription
+                    if !batteryOnly, !self.settings.lighting.managed, let raw = partial.readings["Brightness (raw)"], let value = UInt8(raw) { self.settings.lighting.brightness = value }
+                case .failure(let error):
+                    if !batteryOnly { self.message = error.localizedDescription }
                 }
             }
         }
