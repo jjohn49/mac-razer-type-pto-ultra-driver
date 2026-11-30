@@ -13,9 +13,11 @@ let package = Package(
     targets: [
         .target(name: "KeyboardCore"),
         .target(name: "KeyboardHID", dependencies: ["KeyboardCore"], linkerSettings: [.linkedFramework("IOKit")]),
+        .target(name: "ProTypeHelperCore", dependencies: ["KeyboardHID"]),
         .executableTarget(name: "ProTypeCLI", dependencies: ["KeyboardHID"]),
-        .executableTarget(name: "ProTypeHelper", dependencies: ["KeyboardHID"]),
+        .executableTarget(name: "ProTypeHelper", dependencies: ["ProTypeHelperCore"]),
         .testTarget(name: "KeyboardCoreTests", dependencies: ["KeyboardCore"], resources: [.copy("Fixtures")]),
-        .testTarget(name: "KeyboardHIDTests", dependencies: ["KeyboardHID"])
+        .testTarget(name: "KeyboardHIDTests", dependencies: ["KeyboardHID"]),
+        .testTarget(name: "ProTypeHelperTests", dependencies: ["ProTypeHelperCore"])
     ]
 )

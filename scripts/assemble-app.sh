@@ -9,9 +9,9 @@ app="${1:-build/DerivedData/Build/Products/Release/ProTypeUltra.app}"
 identity="${SIGN_IDENTITY:-$(security find-identity -v -p codesigning 2>/dev/null | grep -o '"Apple Development[^"]*"' | head -1 | tr -d '"')}"
 if [[ -z "$identity" ]]; then
   cat >&2 <<'MSG'
-No code-signing identity found. Without a team identity the helper cannot verify
-which process controls it, so ad-hoc signing must be chosen explicitly:
-  make build SIGN_IDENTITY=-          (ad-hoc; any process running as you may configure the helper)
+No code-signing identity found. An ad-hoc signature cannot authenticate the
+process controlling the helper, so ad-hoc signing must be chosen explicitly:
+  make build SIGN_IDENTITY=-          (ad-hoc; other processes can impersonate the app and CLI)
   make build SIGN_IDENTITY="name"     (an Apple Development or self-signed Code Signing certificate)
 MSG
   exit 1
@@ -56,9 +56,9 @@ iconutil -c icns "$iconset" -o "$helperapp/Contents/Resources/AppIcon.icns"
 install -m 644 scripts/launchd/local.protypeultra.helper.plist scripts/launchd/local.protypeultra.virtualhid.plist "$daemons/"
 install -m 644 "$package" "$app/Contents/Resources/"
 plutil -lint "$daemons"/*.plist "$helperapp/Contents/Info.plist" > /dev/null
-codesign --force --sign "$identity" --identifier local.protypeultra.output "$helperapp/Contents/MacOS/protype-output"
+codesign --force --sign "$identity" --options runtime --identifier local.protypeultra.output "$helperapp/Contents/MacOS/protype-output"
 codesign --force --sign "$identity" --options runtime "$helperapp"
-codesign --force --sign "$identity" --identifier local.protypeultra.cli "$helpers/protype"
+codesign --force --sign "$identity" --options runtime --identifier local.protypeultra.cli "$helpers/protype"
 codesign --force --sign "$identity" --options runtime "$app"
 codesign --verify --deep --strict "$app"
 echo "Assembled $app"

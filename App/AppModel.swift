@@ -24,16 +24,22 @@ import KeyboardHID
     private var recordingHeld = Set<Key>()
     private var lastRecordedTime: Double?
     private let hardwareQueue = DispatchQueue(label: "local.protypeultra.hardware")
+    private let textQueue = DispatchQueue(label: "local.protypeultra.text", qos: .userInitiated)
     private let helperQueue = DispatchQueue(label: "local.protypeultra.helper")
     private let client = HelperClient()
     private var pollInFlight = false
+    private var activationPollPending = false
     private var timer: Timer?
     private var pushWork: DispatchWorkItem?
     private var loadFailed = false
-    private var lastDeviceLabel: String?
+    private var lastHelperDeviceID: String?
+    private var lastDeviceRefresh = -5.0
+    private var hardwareDeviceID: String?
+    private var lastHardwareAttempt = -180.0
     private var hardwareReadPending = false
     private var pushPending = false
     private var lastPushCompleted = -10.0
+    private var lastSyncedConfiguration: HelperConfiguration?
     private var subscriptions = Set<AnyCancellable>()
 
     init() {
@@ -45,17 +51,39 @@ import KeyboardHID
         // not write a file per keystroke.
         $settings.dropFirst().removeDuplicates().debounce(for: .milliseconds(150), scheduler: DispatchQueue.main)
             .sink { [weak self] _ in self?.save() }.store(in: &subscriptions)
-        timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in Task { @MainActor in self?.pollSession() } }
-        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.refreshDevices() }
+        timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.pollSession()
+                if !self.helperConnected && ProcessInfo.processInfo.systemUptime - self.lastDeviceRefresh >= 5 {
+                    self.refreshDevices()
+                } else {
+                    self.refreshHardwareIfDue()
+                }
+            }
         }
+        let workspace = NSWorkspace.shared.notificationCenter
+        workspace.publisher(for: NSWorkspace.didWakeNotification)
+            .sink { [weak self] _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.refreshDevices(forceHardware: true)
+                    self.pollSession(immediate: true)
+                }
+            }.store(in: &subscriptions)
+        workspace.publisher(for: NSWorkspace.didActivateApplicationNotification)
+            .sink { [weak self] _ in Task { @MainActor in self?.pollSession(immediate: true) } }
+            .store(in: &subscriptions)
     }
 
     // MARK: Derived state
 
     var profileIndex: Int { settings.profiles.firstIndex { $0.id == settings.selectedProfile } ?? 0 }
     var profile: Profile { settings.profiles[profileIndex] }
-    var activeProfile: Profile { settings.activeProfile(applicationID: NSWorkspace.shared.frontmostApplication?.bundleIdentifier) }
+    var activeProfileName: String {
+        if let name = helper?.activeProfileName, !name.isEmpty { return name }
+        return settings.activeProfile(applicationID: NSWorkspace.shared.frontmostApplication?.bundleIdentifier).name
+    }
     /// The keyboard the helper would pick, or has picked.
     var automaticDevice: DeviceInfo? { HIDDevices.preferred(devices, override: settings.selectedDevice) }
     var deviceLabel: String { helper?.deviceLabel ?? automaticDevice?.label ?? "No keyboard connected" }
@@ -68,9 +96,10 @@ import KeyboardHID
 
     func save() {
         guard !loadFailed else { return }
-        guard (try? settings.validate()) != nil else { return }
-        do { try ProfileStore.save(settings) } catch { message = error.localizedDescription }
-        schedulePush()
+        do {
+            try ProfileStore.save(settings)
+            if configuration != lastSyncedConfiguration { schedulePush() }
+        } catch { message = error.localizedDescription }
     }
     private var configuration: HelperConfiguration {
         HelperConfiguration(enabled: settings.remappingEnabled, deviceID: settings.selectedDevice, settings: settings)
@@ -83,14 +112,23 @@ import KeyboardHID
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: work)
     }
     func pushConfiguration() {
-        guard (try? settings.validate()) != nil else { return }
-        let request = HelperRequest.configure(configuration)
+        guard !loadFailed else { return }
+        do { try settings.validate() }
+        catch {
+            pushPending = false
+            message = error.localizedDescription
+            return
+        }
+        let sent = configuration
+        let request = HelperRequest.configure(sent)
+        pushPending = true
         helperQueue.async { [weak self, client] in
             let result = Result { try client.exchange(request) }
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.pushPending = false
                 self.lastPushCompleted = ProcessInfo.processInfo.systemUptime
+                if case .success = result { self.lastSyncedConfiguration = sent }
                 self.absorb(result)
             }
         }
@@ -102,9 +140,11 @@ import KeyboardHID
             let result = Result { try client.exchange(.status) }
             DispatchQueue.main.async {
                 guard let self else { return }
-                if case .success(let reply) = result, reply.enabled != self.settings.remappingEnabled {
-                    self.settings.remappingEnabled = reply.enabled
-                    if !self.loadFailed { try? ProfileStore.save(self.settings) }
+                if case .success(let reply) = result, !self.loadFailed {
+                    let original = self.settings
+                    self.reflectHelperSelection(reply)
+                    if self.settings.remappingEnabled != reply.enabled { self.settings.remappingEnabled = reply.enabled }
+                    if self.settings != original { try? ProfileStore.save(self.settings) }
                 }
                 self.absorb(result)
                 self.initialSyncDone = true
@@ -115,13 +155,24 @@ import KeyboardHID
 
     // MARK: Session poll
 
-    func pollSession() {
-        guard !pollInFlight else { return }; pollInFlight = true
+    func pollSession(immediate: Bool = false) {
+        if pollInFlight {
+            if immediate { activationPollPending = true }
+            return
+        }
+        pollInFlight = true
         let request = HelperRequest.session(frontmostApplication: NSWorkspace.shared.frontmostApplication?.bundleIdentifier, recording: recording)
         helperQueue.async { [weak self, client] in
             let result = Result { try client.exchange(request) }
             DispatchQueue.main.async {
-                guard let self else { return }; self.pollInFlight = false
+                guard let self else { return }
+                self.pollInFlight = false
+                defer {
+                    if self.activationPollPending {
+                        self.activationPollPending = false
+                        self.pollSession()
+                    }
+                }
                 self.absorb(result)
                 if case .success(let reply) = result {
                     if self.settings.remappingEnabled { for action in reply.actions { self.perform(action) } }
@@ -129,21 +180,41 @@ import KeyboardHID
                     // The helper owns "enabled" (emergency chord, CLI). Reflect it unless we
                     // are in the middle of pushing our own change.
                     let settled = !self.pushPending && ProcessInfo.processInfo.systemUptime - self.lastPushCompleted > 1.5
-                    if settled && reply.enabled != self.settings.remappingEnabled {
-                        self.settings.remappingEnabled = reply.enabled
+                    if settled && !self.loadFailed {
+                        if reply.enabled != self.settings.remappingEnabled,
+                           self.settings.remappingEnabled == self.lastSyncedConfiguration?.enabled {
+                            self.lastSyncedConfiguration?.enabled = reply.enabled
+                            self.lastSyncedConfiguration?.settings.remappingEnabled = reply.enabled
+                            self.settings.remappingEnabled = reply.enabled
+                        }
+                        if self.settings.selectedProfile == self.lastSyncedConfiguration?.settings.selectedProfile {
+                            self.reflectHelperSelection(reply)
+                        }
                     }
                 }
             }
         }
     }
+    private func reflectHelperSelection(_ reply: HelperReply) {
+        guard let id = reply.selectedProfileID, id != settings.selectedProfile,
+              settings.profiles.contains(where: { $0.id == id }) else { return }
+        lastSyncedConfiguration?.settings.selectedProfile = id
+        settings.selectedProfile = id
+    }
+
     private func absorb(_ result: Result<HelperReply, Error>) {
         // Assign only on change: every assignment re-renders every view watching the
         // model, and this runs twice a second whether or not anything changed.
         switch result {
         case .success(let reply):
+            let connected = !helperConnected
             if helper != reply { helper = reply }
             if helperError != nil { helperError = nil }
-            if reply.deviceLabel != lastDeviceLabel { lastDeviceLabel = reply.deviceLabel; refreshDevices() }
+            if connected || reply.deviceID != lastHelperDeviceID {
+                lastHardwareAttempt = -180
+                lastHelperDeviceID = reply.deviceID
+                refreshDevices()
+            }
         case .failure(let error):
             let text = error.localizedDescription
             if helper != nil { helper = nil }
@@ -153,19 +224,42 @@ import KeyboardHID
 
     // MARK: Devices and hardware
 
-    func refreshDevices() {
-        devices = HIDDevices.list()
-        if settings.selectedDevice != nil, !devices.contains(where: { $0.id == settings.selectedDevice }) { /* keep override; it applies when that keyboard returns */ }
+    func refreshDevices(forceHardware: Bool = false) {
+        lastDeviceRefresh = ProcessInfo.processInfo.systemUptime
+        let next = HIDDevices.list()
+        if devices != next { devices = next }
+        refreshHardwareIfDue(force: forceHardware)
     }
+
+    private func refreshHardwareIfDue(force: Bool = false) {
+        let id = automaticDevice.flatMap { $0.hasControlInterface ? $0.id : nil }
+        if hardwareDeviceID != id {
+            hardwareDeviceID = id
+            snapshot = HardwareSnapshot()
+            snapshotDate = nil
+            lastHardwareAttempt = -180
+        }
+        guard id != nil, helper?.hardwareAvailable == true || HIDDevices.permissionGranted() else { return }
+        if force {
+            readHardware()
+        } else if !busy && ProcessInfo.processInfo.systemUptime - lastHardwareAttempt >= 180 {
+            readHardware()
+        }
+    }
+
     /// Reads over the control interface, which the helper never seizes, so
     /// remapping continues meanwhile.
     func readHardware() {
-        guard !busy else { hardwareReadPending = true; return }; busy = true
+        guard !busy else { hardwareReadPending = true; return }
+        busy = true
+        lastHardwareAttempt = ProcessInfo.processInfo.systemUptime
         let id = automaticDevice?.id
         hardwareQueue.async { [weak self] in
             let result = Result { try Hardware.read(deviceID: id) }
             DispatchQueue.main.async {
-                guard let self else { return }; self.busy = false
+                guard let self else { return }
+                defer { self.finishHardwareOperation() }
+                guard id == self.automaticDevice?.id else { return }
                 switch result {
                 case .success(let snapshot):
                     self.snapshot = snapshot; self.snapshotDate = Date()
@@ -173,7 +267,6 @@ import KeyboardHID
                     if !self.settings.lighting.managed, let raw = snapshot.readings["Brightness (raw)"], let value = UInt8(raw) { self.settings.lighting.brightness = value }
                 case .failure(let error): self.message = error.localizedDescription
                 }
-                if self.hardwareReadPending { self.hardwareReadPending = false; self.readHardware() }
             }
         }
     }
@@ -186,11 +279,26 @@ import KeyboardHID
         hardwareQueue.async { [weak self] in
             let result = Result { _ = try Hardware.session(deviceID: id).perform(command) }
             DispatchQueue.main.async {
-                guard let self else { return }; self.busy = false
-                if case .failure(let error) = result { self.message = error.localizedDescription }
-                if let next = self.pendingCommand { self.pendingCommand = nil; self.apply(next) }
-                else if case .success = result { self.readHardware() }
+                guard let self else { return }
+                switch result {
+                case .success: self.finishHardwareOperation(readBack: true)
+                case .failure(let error):
+                    self.message = error.localizedDescription
+                    self.finishHardwareOperation()
+                }
             }
+        }
+    }
+
+    private func finishHardwareOperation(readBack: Bool = false) {
+        busy = false
+        hardwareReadPending = hardwareReadPending || readBack
+        if let next = pendingCommand {
+            pendingCommand = nil
+            apply(next)
+        } else if hardwareReadPending {
+            hardwareReadPending = false
+            readHardware()
         }
     }
 
@@ -199,30 +307,109 @@ import KeyboardHID
     func perform(_ action: UserAction) {
         switch action.kind {
         case .launch:
-            guard action.value.hasPrefix("/"), action.value.hasSuffix(".app"),
+            guard Profile.isApplicationPath(action.value),
                   Bundle(url: URL(fileURLWithPath: action.value))?.bundleIdentifier != nil else { message = "Launch action skipped: not an application bundle."; return }
             NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: action.value), configuration: .init()) { _, error in
                 if let error { DispatchQueue.main.async { self.message = error.localizedDescription } }
             }
         case .text:
             guard AXIsProcessTrusted() else { message = "Text insertion requires Accessibility permission in Setup."; return }
-            guard action.value.utf16.count <= 32768 else { return }
-            // Small chunks, without splitting UTF-16 surrogate pairs.
-            var chunks: [[UInt16]] = [[]]
-            for scalar in action.value.unicodeScalars {
-                let units = Array(String(scalar).utf16)
-                if chunks[chunks.count - 1].count + units.count > 20 { chunks.append([]) }
-                chunks[chunks.count - 1] += units
-            }
-            for units in chunks where !units.isEmpty {
-                let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true)
-                let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false)
-                units.withUnsafeBufferPointer { pointer in
-                    if let base = pointer.baseAddress { down?.keyboardSetUnicodeString(stringLength: units.count, unicodeString: base); up?.keyboardSetUnicodeString(stringLength: units.count, unicodeString: base) }
-                }
-                down?.flags = []; up?.flags = []; down?.post(tap: .cghidEventTap); up?.post(tap: .cghidEventTap)
-            }
+            guard action.value.utf8.count <= 32_768 else { return }
+            let text = action.value
+            textQueue.async { Self.postText(text) }
         default: break
+        }
+    }
+
+    private nonisolated static func postText(_ text: String) {
+        func post(key: CGKeyCode, units: [UInt16] = []) {
+            for isDown in [true, false] {
+                let event = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: isDown)
+                units.withUnsafeBufferPointer { buffer in
+                    if let base = buffer.baseAddress, !buffer.isEmpty {
+                        event?.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: base)
+                    }
+                }
+                event?.flags = []
+                event?.post(tap: .cghidEventTap)
+            }
+            usleep(2_000)
+        }
+
+        var units: [UInt16] = []
+        for scalar in text.unicodeScalars {
+            if scalar == "\n" || scalar == "\t" {
+                if !units.isEmpty { post(key: 0, units: units); units.removeAll(keepingCapacity: true) }
+                post(key: scalar == "\n" ? 0x24 : 0x30)
+            } else {
+                let next = String(scalar).utf16
+                if units.count + next.count > 20 { post(key: 0, units: units); units.removeAll(keepingCapacity: true) }
+                units.append(contentsOf: next)
+            }
+        }
+        if !units.isEmpty { post(key: 0, units: units) }
+    }
+
+    // MARK: Profile editing
+
+    func addProfile(duplicating: Bool = false) {
+        guard settings.profiles.count < 100 else { message = "You can save up to 100 profiles."; return }
+        var added = duplicating ? profile : Profile()
+        added.id = UUID()
+        added.applicationIDs = []
+        if duplicating {
+            var name = String(added.name.prefix(95))
+            while name.utf8.count > 195 { name.removeLast() }
+            added.name = name.trimmingCharacters(in: .whitespacesAndNewlines) + " copy"
+        } else { added.name = "New profile" }
+        var next = settings
+        next.profiles.append(added)
+        next.selectedProfile = added.id
+        _ = replaceSettings(next)
+    }
+
+    func deleteProfile() {
+        let removed = profile.id
+        var next = settings
+        next.profiles.removeAll { $0.id == removed }
+        guard let fallback = next.profiles.first else { return }
+        next.selectedProfile = fallback.id
+        // A deleted target becomes the existing "next profile" action.
+        for index in next.profiles.indices {
+            next.profiles[index].bindings = next.profiles[index].bindings.map { binding in
+                guard binding.targetProfileID == removed else { return binding }
+                var binding = binding
+                binding.targetProfileID = nil
+                return binding
+            }
+        }
+        _ = replaceSettings(next)
+    }
+
+    @discardableResult
+    func updateProfile(_ updated: Profile) -> Bool {
+        do { try applyProfileEdit(updated); return true }
+        catch { message = error.localizedDescription; return false }
+    }
+
+    func applyProfileEdit(_ updated: Profile) throws {
+        guard let index = settings.profiles.firstIndex(where: { $0.id == updated.id }) else {
+            throw ProfileError.invalid("The profile was deleted.")
+        }
+        var next = settings
+        next.profiles[index] = updated
+        try next.validate()
+        settings = next
+    }
+
+    private func replaceSettings(_ next: KeyboardCore.Settings) -> Bool {
+        do {
+            try next.validate()
+            settings = next
+            return true
+        } catch {
+            message = error.localizedDescription
+            return false
         }
     }
 
@@ -247,7 +434,9 @@ import KeyboardHID
         recordingHeld = []
         guard !recordedSteps.isEmpty else { return }
         var macro = Macro(); macro.name = "Recorded macro"; macro.steps = recordedSteps
-        settings.profiles[profileIndex].macros.append(macro); save()
+        var profile = profile
+        profile.macros.append(macro)
+        updateProfile(profile)
     }
 
     // MARK: Import, export, diagnostics, login item
@@ -257,10 +446,34 @@ import KeyboardHID
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
             var imported = try ProfileStore.decode(Data(contentsOf: url))
-            imported.remappingEnabled = settings.remappingEnabled
+            guard confirmImportedActions(imported) else { return }
+            imported.remappingEnabled = loadFailed ? helper?.enabled ?? false : settings.remappingEnabled
+            imported.allowCLIConfiguration = settings.allowCLIConfiguration
             loadFailed = false; settings = imported; save(); refreshDevices()
         } catch { message = error.localizedDescription }
     }
+    private func confirmImportedActions(_ imported: KeyboardCore.Settings) -> Bool {
+        let bindings = imported.profiles.flatMap(\.bindings)
+        let launches = bindings.filter { $0.kind == .launch }
+        let texts = bindings.filter { $0.kind == .text }.count
+        let macros = bindings.filter { $0.kind == .macro }.count
+        guard !launches.isEmpty || texts > 0 || macros > 0 else { return true }
+
+        let targets = Set(launches.map(\.text)).sorted()
+        let preview = targets.prefix(8).map { path in
+            path.count > 160 ? String(path.prefix(159)) + "…" : path
+        }.joined(separator: "\n")
+        let remaining = targets.count > 8 ? "\n… and \(targets.count - 8) more" : ""
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Import settings with keyboard actions?"
+        alert.informativeText = "These bindings replace your current settings: \(launches.count) launch, \(texts) text, and \(macros) macro." +
+            (targets.isEmpty ? "" : "\n\nApplications:\n" + preview + remaining)
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Import")
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
     func exportSettings() {
         let panel = NSSavePanel(); panel.nameFieldStringValue = "ProTypeUltra-profiles.json"; panel.allowedContentTypes = [.json]
         guard panel.runModal() == .OK, let url = panel.url else { return }

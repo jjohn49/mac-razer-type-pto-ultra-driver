@@ -72,15 +72,25 @@ public enum LightingEffect: String, Codable, CaseIterable, Sendable { case off, 
 /// in particular device-mode writes that can switch the keyboard into firmware
 /// update mode, is refused regardless of who asks.
 public enum ProxyPolicy {
-    public static let allowed: Set<UInt16> = [
-        0x0081, 0x0084,         // firmware version, device mode (read)
-        0x0780, 0x0783, 0x0784, // battery, idle time, charging (read)
-        0x0703,                 // idle time (write)
-        0x0F84, 0x0F04, 0x0F02  // brightness read/write, effect
-    ]
+    private static let effects = LightingEffect.allCases.map { RazerCommand.effect($0).arguments }
+
     public static func permits(_ packet: [UInt8]) -> Bool {
-        guard packet.count == 90, packet[88] == RazerCommand.checksum(packet), packet[5] <= 80 else { return false }
-        return allowed.contains(UInt16(packet[6]) << 8 | UInt16(packet[7]))
+        guard packet.count == 90, packet[0] == 0, packet[1] == 0x1F || packet[1] == 0x9F,
+              packet[2] == 0, packet[3] == 0, packet[4] == 0, packet[89] == 0,
+              packet[5] <= 80, packet[88] == RazerCommand.checksum(packet) else { return false }
+        let length = Int(packet[5])
+        switch UInt16(packet[6]) << 8 | UInt16(packet[7]) {
+        case 0x0081, 0x0084, 0x0780, 0x0783, 0x0784:
+            return length == 2
+        case 0x0F84, 0x0F04:
+            return length == 3 && packet[8] == 1 && packet[9] == 5
+        case 0x0703:
+            return length == 2 && (60...900).contains(Int(packet[8]) * 256 + Int(packet[9]))
+        case 0x0F02:
+            return effects.contains { packet[8..<(8 + length)].elementsEqual($0) }
+        default:
+            return false
+        }
     }
 }
 

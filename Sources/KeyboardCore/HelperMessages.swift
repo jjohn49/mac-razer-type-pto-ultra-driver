@@ -75,12 +75,12 @@ public struct HelperReply: Codable, Equatable, Sendable {
     /// Accessibility granted to the helper. On macOS 26.1+ this is the grant that
     /// permits capturing the keyboard; Input Monitoring no longer lists daemons.
     public var accessibilityTrusted = false
-    /// False when the helper is not team-signed and therefore cannot verify which
-    /// process is talking to it (ad-hoc builds).
+    /// False for ad-hoc builds, where controller identifiers cannot be authenticated.
     public var peerVerification = false
     public var deviceLabel: String?
     public var deviceID: String?
     public var activeProfileName = ""
+    public var selectedProfileID: UUID?
     public var sessionConnected = false
     public var helperVersion = helperProtocolVersion
     public var actions: [UserAction] = []

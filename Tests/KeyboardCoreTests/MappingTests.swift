@@ -47,8 +47,10 @@ final class MappingTests:XCTestCase {
         XCTAssertEqual(e.tick(now:10),[])
         let counted=macroEngine(.counted)
         XCTAssertEqual(counted.handle(a,down:true,now:0),[.key(b,true)])
-        XCTAssertEqual(counted.tick(now:1),[.key(b,false),.key(b,true),.key(b,false)])
-        XCTAssertEqual(counted.tick(now:2),[])
+        XCTAssertEqual(counted.tick(now: 0.1), [.key(b, false)])
+        XCTAssertEqual(counted.tick(now: 0.111), [.key(b, true)])
+        XCTAssertEqual(counted.tick(now: 0.22), [.key(b, false)])
+        XCTAssertEqual(counted.tick(now: 2), [])
     }
     func testResetAndProfileSwitchReleaseEverything() {
         let e=macroEngine(.toggle)
@@ -77,5 +79,60 @@ final class MappingTests:XCTestCase {
         XCTAssertEqual(e.handle(a,down:true,now:0),[.userAction(.text,"Hello")])
         XCTAssertEqual(e.handle(a,down:true,now:0),[])
         XCTAssertEqual(e.handle(a,down:false,now:1),[])
+    }
+
+    func testMacroDoesNotCatchUpAfterSleepOrAtRoundWrap() {
+        let engine = macroEngine(.toggle)
+        XCTAssertEqual(engine.handle(a, down: true, now: 0), [.key(b, true)])
+        XCTAssertEqual(engine.tick(now: 120), [.key(b, false)])
+        XCTAssertEqual(engine.tick(now: 120.005), [])
+        XCTAssertEqual(engine.tick(now: 120.02), [.key(b, true)])
+        // Even a short stall at the end of the sequence starts the next round from now.
+        XCTAssertEqual(engine.tick(now: 120.4), [.key(b, false)])
+        XCTAssertEqual(engine.tick(now: 120.405), [])
+        XCTAssertEqual(engine.tick(now: 120.42), [.key(b, true)])
+    }
+
+    func testHeldPointerRepeatsOncePerTickWithoutCatchUp() {
+        var profile = Profile()
+        var binding = Binding(source: a)
+        binding.kind = .pointer
+        binding.dx = 4
+        binding.dy = -5
+        binding.scroll = 3
+        binding.hscroll = -2
+        profile.bindings = [binding]
+        let engine = MappingEngine(profile: profile)
+        let output: [Output] = [.pointer(4, -5, 3, -2)]
+        XCTAssertFalse(engine.playing)
+        XCTAssertEqual(engine.handle(a, down: true, now: 0), output)
+        XCTAssertTrue(engine.playing)
+        XCTAssertEqual(engine.handle(a, down: true, now: 0.01), [])
+        XCTAssertEqual(engine.tick(now: 0.015), [])
+        XCTAssertEqual(engine.tick(now: 0.016), output)
+        XCTAssertEqual(engine.tick(now: 120), output)
+        XCTAssertEqual(engine.tick(now: 120.01), [])
+        XCTAssertEqual(engine.handle(a, down: false, now: 120.02), [])
+        XCTAssertFalse(engine.playing)
+        XCTAssertEqual(engine.tick(now: 121), [])
+    }
+
+    func testProfileSwitchEmitsTargetOrCyclesAndSuppressesHeldTrigger() {
+        var profile = Profile()
+        let destination = Profile()
+        var binding = Binding(source: a)
+        binding.kind = .switchProfile
+        binding.targetProfileID = destination.id
+        profile.bindings = [binding]
+        let engine = MappingEngine(profile: profile)
+        XCTAssertEqual(engine.handle(a, down: true, now: 0), [.switchProfile(destination.id)])
+        XCTAssertTrue(engine.setProfile(destination).isEmpty)
+        XCTAssertEqual(engine.handle(a, down: true, now: 1), [])
+        XCTAssertEqual(engine.handle(a, down: false, now: 2), [])
+
+        binding.targetProfileID = nil
+        profile.bindings = [binding]
+        XCTAssertTrue(engine.setProfile(profile).isEmpty)
+        XCTAssertEqual(engine.handle(a, down: true, now: 3), [.switchProfile(nil)])
     }
 }

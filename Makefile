@@ -25,6 +25,9 @@ bridge: deps
 
 test:
 	swift test
+	mkdir -p build
+	clang++ -std=c++23 -Wall -Wextra -Werror Tests/BridgeTests/protocol_tests.cpp -o build/bridge-protocol-tests
+	./build/bridge-protocol-tests
 
 probe: cli
 	.build/release/protype probe

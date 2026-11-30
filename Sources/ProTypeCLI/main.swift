@@ -25,8 +25,10 @@ do {
         try printJSON(HelperClient().exchange(.configure(HelperConfiguration(enabled:settings.remappingEnabled,deviceID:settings.selectedDevice,settings:settings))))
     case "enable", "disable":
         var settings=try ProfileStore.load(); settings.remappingEnabled = arguments[0] == "enable"
+        let configuration = HelperConfiguration(enabled: settings.remappingEnabled, deviceID: settings.selectedDevice, settings: settings)
+        let reply = try HelperClient().exchange(.configure(configuration))
         try ProfileStore.save(settings)
-        try printJSON(HelperClient().exchange(.configure(HelperConfiguration(enabled:settings.remappingEnabled,deviceID:settings.selectedDevice,settings:settings))))
+        try printJSON(reply)
     case "brightness":
         guard arguments.count == 2, let value=UInt8(arguments[1]) else { throw RazerError.invalidRequest }
         let s=try Hardware.session(deviceID:deviceID)
@@ -74,8 +76,16 @@ do {
         let devices=HIDDevices.enumerate().filter { deviceID == nil || HIDDevices.identity($0) == deviceID }
         guard !devices.isEmpty else { throw RazerError.unavailable("Connect the keyboard") }
         print("Explicit input diagnostic for \(seconds) seconds. Press only test keys; no output is saved.")
+        var opened: [IOHIDDevice] = []
+        defer {
+            for d in opened {
+                IOHIDDeviceUnscheduleFromRunLoop(d, CFRunLoopGetCurrent(), CFRunLoopMode.defaultMode.rawValue)
+                IOHIDDeviceClose(d, 0)
+            }
+        }
         for d in devices {
             guard IOHIDDeviceOpen(d,0) == 0 else { throw RazerError.unavailable("Input Monitoring required") }
+            opened.append(d)
             IOHIDDeviceRegisterInputValueCallback(d,{ _,_,_,value in
                 let e=IOHIDValueGetElement(value)
                 print(String(format:"page=%04x usage=%04x value=%ld",IOHIDElementGetUsagePage(e),IOHIDElementGetUsage(e),IOHIDValueGetIntegerValue(value)))
@@ -83,13 +93,13 @@ do {
             IOHIDDeviceScheduleWithRunLoop(d,CFRunLoopGetCurrent(),CFRunLoopMode.defaultMode.rawValue)
         }
         CFRunLoopRunInMode(.defaultMode,seconds,false)
-        for d in devices { IOHIDDeviceClose(d,0); IOHIDDeviceUnscheduleFromRunLoop(d,CFRunLoopGetCurrent(),CFRunLoopMode.defaultMode.rawValue) }
     default:
         print("""
         protype list | probe | permission | helper-status | validate FILE
         protype enable | disable | configure SETTINGS.json   (pushes your settings to the helper)
         protype brightness RAW_0_255 | effect off|staticWhite|breathing | idle SECONDS
         protype roundtrip-brightness | roundtrip-idle | watch [SECONDS]
+        Allow CLI configuration under Setup → This app for enable, disable, or configure.
         Add --device ID when multiple devices are connected. Writes affect real hardware.
         """)
     }

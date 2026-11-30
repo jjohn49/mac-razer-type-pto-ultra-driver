@@ -54,6 +54,44 @@ final class ProtocolTests:XCTestCase {
         XCTAssertEqual(RazerCommand.effect(.staticWhite).arguments,[1,5,1,0,1,1,255,255,255])
         XCTAssertEqual(RazerCommand.effect(.breathing).arguments,[1,5,2,1,1,1,255,255,255])
     }
+    func testProxyForwardsOnlyKnownCommands() throws {
+        let commands: [RazerCommand] = [.firmware, .mode, .brightness, .battery, .charging, .idle,
+                                       .brightness(7), try .idle(seconds: 60), try .idle(seconds: 900)]
+        for command in commands + LightingEffect.allCases.map(RazerCommand.effect) {
+            for transaction: UInt8 in [0x1F, 0x9F] {
+                XCTAssertTrue(ProxyPolicy.permits(try command.packet(transaction: transaction)), "\(command.commandClass)/\(command.id)")
+            }
+        }
+        // Device-mode write (can enter firmware-update mode) and arbitrary classes are refused.
+        XCTAssertFalse(ProxyPolicy.permits(try RazerCommand(0x00, 0x04, [3, 0]).packet(transaction: 0x1F)))
+        XCTAssertFalse(ProxyPolicy.permits(try RazerCommand(0x0F, 0x03, [0, 0, 0, 0]).packet(transaction: 0x1F)))
+        var corrupted = try RazerCommand.firmware.packet(transaction: 0x1F); corrupted[88] ^= 1
+        XCTAssertFalse(ProxyPolicy.permits(corrupted))
+        XCTAssertFalse(ProxyPolicy.permits([UInt8](repeating: 0, count: 89)))
+    }
+
+    func testProxyRejectsInvalidHeadersAndLengths() throws {
+        let valid = try RazerCommand.firmware.packet(transaction: 0x1F)
+        for (index, value): (Int, UInt8) in [(0, 2), (1, 1), (2, 1), (3, 1), (4, 1), (5, 1), (5, 3), (5, 81), (89, 1)] {
+            var packet = valid
+            packet[index] = value
+            packet[88] = RazerCommand.checksum(packet)
+            XCTAssertFalse(ProxyPolicy.permits(packet), "Invalid byte \(index): \(value)")
+        }
+    }
+
+    func testProxyRejectsUnsafeIdleAndLightingArguments() throws {
+        let unsafe: [RazerCommand] = [
+            .init(7, 3, [0, 59]), .init(7, 3, [3, 133]), .init(7, 3, [255, 255]),
+            .init(7, 3, [0, 60, 0]), .init(0x0F, 4, [0, 5, 255]), .init(0x0F, 4, [1, 6, 255]),
+            .init(0x0F, 0x84, [1, 5]), .init(0x0F, 0x84, [1, 2, 0]),
+            .init(0x0F, 2, [1, 5, 3, 0, 0, 0]), .init(0x0F, 2, [1, 5, 0, 1, 0, 0]),
+            .init(0x0F, 2, [1, 5, 0, 0, 0, 0, 0]), .init(0x0F, 2, [1, 5, 1, 0, 1, 1, 255, 0, 255])
+        ]
+        for command in unsafe {
+            XCTAssertFalse(ProxyPolicy.permits(try command.packet(transaction: 0x1F)), "\(command)")
+        }
+    }
 }
 final class FakeTransport:ReportTransport {
     var replies:[[UInt8]]=[]
@@ -62,17 +100,5 @@ final class FakeTransport:ReportTransport {
         calls += 1
         guard !replies.isEmpty else { throw RazerError.transport("timeout") }
         return replies.removeFirst()
-    }
-
-    func testProxyForwardsOnlyKnownCommands() throws {
-        for command in [RazerCommand.firmware, .mode, .brightness, .battery, .charging, .idle, .brightness(7), try .idle(seconds: 120), .effect(.breathing)] {
-            XCTAssertTrue(ProxyPolicy.permits(try command.packet(transaction: 0x1F)), "\(command.commandClass)/\(command.id)")
-        }
-        // Device-mode write (can enter firmware-update mode) and arbitrary classes are refused.
-        XCTAssertFalse(ProxyPolicy.permits(try RazerCommand(0x00, 0x04, [3, 0]).packet(transaction: 0x1F)))
-        XCTAssertFalse(ProxyPolicy.permits(try RazerCommand(0x0F, 0x03, [0, 0, 0, 0]).packet(transaction: 0x1F)))
-        var corrupted = try RazerCommand.firmware.packet(transaction: 0x1F); corrupted[88] ^= 1
-        XCTAssertFalse(ProxyPolicy.permits(corrupted))
-        XCTAssertFalse(ProxyPolicy.permits([UInt8](repeating: 0, count: 89)))
     }
 }

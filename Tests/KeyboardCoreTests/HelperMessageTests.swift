@@ -33,11 +33,16 @@ final class HelperMessageTests: XCTestCase {
         var reply = HelperReply(status: "Active")
         reply.capturing = true; reply.enabled = true; reply.captureDenied = false
         reply.deviceLabel = "Pro Type Ultra — USB"; reply.activeProfileName = "Default"; reply.sessionConnected = true
+        reply.selectedProfileID = UUID()
         let decoded = try JSONDecoder().decode(HelperReply.self, from: JSONEncoder().encode(reply))
         XCTAssertEqual(decoded.deviceLabel, reply.deviceLabel)
         XCTAssertEqual(decoded.activeProfileName, "Default")
+        XCTAssertEqual(decoded.selectedProfileID, reply.selectedProfileID)
         XCTAssertTrue(decoded.sessionConnected)
         XCTAssertEqual(decoded.helperVersion, helperProtocolVersion)
+        reply.selectedProfileID = nil
+        let legacy = try JSONDecoder().decode(HelperReply.self, from: JSONEncoder().encode(reply))
+        XCTAssertNil(legacy.selectedProfileID)
     }
     func testSettingsWithoutRemappingKeyDecodesDisabled() throws {
         let json = #"{"version":1,"profiles":[{"id":"6B1A3C0E-0000-4000-8000-000000000001","name":"Default","applicationIDs":[],"bindings":[],"macros":[]}],"selectedProfile":"6B1A3C0E-0000-4000-8000-000000000001","automaticProfiles":true}"#

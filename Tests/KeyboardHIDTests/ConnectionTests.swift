@@ -35,4 +35,47 @@ final class ConnectionTests:XCTestCase {
         _=bytes.withUnsafeBytes { Darwin.send(fd[0],$0.baseAddress,$0.count,0) }
         XCTAssertThrowsError(try LocalConnection.receive(HelperRequest.self,fd:fd[1]))
     }
+
+    func testReceivesMultiChunkFrame() throws {
+        let fd = try pair()
+        defer { fd.forEach { close($0) } }
+        let message = String(repeating: "chunked input ", count: 20_000)
+        let sent = expectation(description: "Frame sent")
+        DispatchQueue.global().async {
+            defer { sent.fulfill() }
+            do { try LocalConnection.send(message, fd: fd[0]) }
+            catch { XCTFail(error.localizedDescription) }
+        }
+        XCTAssertEqual(try LocalConnection.receive(String.self, fd: fd[1]), message)
+        wait(for: [sent], timeout: 3)
+    }
+
+    func testDeadlineAppliesToAllPartsOfFrame() throws {
+        let fd = try pair()
+        defer { fd.forEach { close($0) } }
+        // Each piece arrives before the per-recv timeout, but the whole frame takes 3 s.
+        let finished = expectation(description: "Writer finished")
+        DispatchQueue.global().async {
+            defer { finished.fulfill() }
+            let chunks: [[UInt8]] = [[0, 0], [0, 2], [0x22], [0x22]]
+            for (index, bytes) in chunks.enumerated() {
+                if index > 0 { Thread.sleep(forTimeInterval: 1) }
+                _ = bytes.withUnsafeBytes { Darwin.send(fd[0], $0.baseAddress, $0.count, 0) }
+            }
+        }
+        let start = DispatchTime.now()
+        XCTAssertThrowsError(try LocalConnection.receive(String.self, fd: fd[1]))
+        XCTAssertLessThan(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds, 2_950_000_000)
+        wait(for: [finished], timeout: 2)
+    }
+
+    func testEmptyAndTruncatedFramesAreRejected() throws {
+        for bytes: [UInt8] in [[0, 0, 0, 0], [0, 0], [0, 0, 0, 2, 0x22]] {
+            let fd = try pair()
+            defer { fd.forEach { close($0) } }
+            _ = bytes.withUnsafeBytes { Darwin.send(fd[0], $0.baseAddress, $0.count, 0) }
+            shutdown(fd[0], SHUT_WR)
+            XCTAssertThrowsError(try LocalConnection.receive(String.self, fd: fd[1]))
+        }
+    }
 }

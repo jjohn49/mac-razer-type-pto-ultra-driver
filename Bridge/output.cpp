@@ -1,14 +1,15 @@
 // Uses the Boost-licensed pqrs virtual-HID client; see THIRD_PARTY.md.
 #include <atomic>
 #include <iostream>
-#include <sstream>
 #include <thread>
 #include <unistd.h>
 #include <pqrs/karabiner/driverkit/virtual_hid_device_driver.hpp>
 #include <pqrs/karabiner/driverkit/virtual_hid_device_service.hpp>
+#include "protocol.hpp"
 
 namespace report = pqrs::karabiner::driverkit::virtual_hid_device_driver::hid_report;
 using Client = pqrs::karabiner::driverkit::virtual_hid_device_service::client;
+using protype::bridge::CommandKind;
 
 int main() {
   if (geteuid() != 0) { std::cerr << "Run via the installed input helper.\n"; return 1; }
@@ -42,18 +43,16 @@ int main() {
     client->async_post_report(keys); client->async_post_report(consumer);
     client->async_post_report(desktop); client->async_post_report(mouse);
   };
-  for (std::string line; std::getline(std::cin,line);) {
-    if (line.size() > 100) break;
-    std::istringstream input(line);
-    char command; input >> command;
-    if (command == 'R') { reset(); continue; }
+  for (std::string line; std::getline(std::cin, line);) {
+    const auto parsed = protype::bridge::parse_line(line);
+    if (parsed.kind == CommandKind::invalid) break;
+    if (parsed.kind == CommandKind::reset) { reset(); continue; }
     if (!ready) continue;
-    if (command == 'K') {
-      unsigned page,usage,down;
-      if (!(input >> page >> usage >> down) || down > 1) break;
+    if (parsed.kind == CommandKind::key) {
+      const unsigned page = parsed.page, usage = parsed.usage, down = parsed.down;
       if (page == 7 && usage >= 4 && usage <= 231) {
         if (usage >= 224) {
-          auto modifier = static_cast<report::modifier>(1u << (usage-224));
+          auto modifier = static_cast<report::modifier>(1u << (usage - 224));
           if (down) keys.modifiers.insert(modifier); else keys.modifiers.erase(modifier);
         } else { if (down) keys.keys.insert(usage); else keys.keys.erase(usage); }
         client->async_post_report(keys);
@@ -67,13 +66,14 @@ int main() {
         if (down) mouse.buttons.insert(usage); else mouse.buttons.erase(usage);
         client->async_post_report(mouse);
       }
-    } else if (command == 'P') {
-      int x,y,wheel;
-      if (!(input >> x >> y >> wheel) || x < -127 || x > 127 || y < -127 || y > 127 || wheel < -127 || wheel > 127) break;
-      mouse.x=static_cast<uint8_t>(x); mouse.y=static_cast<uint8_t>(y); mouse.vertical_wheel=static_cast<uint8_t>(wheel);
+    } else if (parsed.kind == CommandKind::pointer) {
+      mouse.horizontal_wheel = static_cast<uint8_t>(parsed.hwheel);
+      mouse.x = static_cast<uint8_t>(parsed.x);
+      mouse.y = static_cast<uint8_t>(parsed.y);
+      mouse.vertical_wheel = static_cast<uint8_t>(parsed.wheel);
       client->async_post_report(mouse);
-      mouse.x=0; mouse.y=0; mouse.vertical_wheel=0;
-    } else break;
+      mouse.x = 0; mouse.y = 0; mouse.vertical_wheel = 0; mouse.horizontal_wheel = 0;
+    }
   }
   reset();
   std::this_thread::sleep_for(std::chrono::milliseconds(100));

@@ -6,9 +6,10 @@ struct LightingView: View {
     @EnvironmentObject var model: AppModel
     @State private var brightness = 255.0
     @State private var dragging = false
+    @State private var brightnessPreview: Task<Void, Never>?
     @State private var idle = 900
     @State private var idleWork: DispatchWorkItem?
-    @State private var syncingIdle = false
+
     private var lighting: SwiftUI.Binding<LightingSettings> {
         SwiftUI.Binding(get: { model.settings.lighting }, set: { value in var next = value; next.managed = true; model.settings.lighting = next })
     }
@@ -29,7 +30,6 @@ struct LightingView: View {
                     HStack {
                         Slider(value: $brightness, in: 0...255, step: 1) { Text("Brightness") } onEditingChanged: { editing in
                             dragging = editing
-                            if !editing { lighting.wrappedValue.brightness = UInt8(brightness) }
                         }
                         Text(brightness == 0 ? "Off" : "\(Int(brightness))").monospacedDigit().frame(width: 36, alignment: .trailing)
                     }
@@ -53,7 +53,11 @@ struct LightingView: View {
                          : "Showing the keyboard's current setting. Change anything here and the background service will keep it from then on.")
                 }
                 Section {
-                    Stepper("Sleep after \(idle / 60) min of inactivity", value: $idle, in: 60...900, step: 60)
+                    Stepper("Sleep after \(idleLabel) of inactivity") {
+                        changeIdle(by: 60)
+                    } onDecrement: {
+                        changeIdle(by: -60)
+                    }
                 } header: { Text("Power") } footer: {
                     Text("Written to the keyboard when changed. Effects beyond static and breathing are brightness animations: this keyboard has one white zone and refuses per-key control. Breathing and the sleep timer are unverified on hardware; Bluetooth configuration is not supported yet.")
                 }
@@ -61,22 +65,47 @@ struct LightingView: View {
             .formStyle(.grouped)
             .disabled(!model.canConfigure)
         }
-        .onAppear { brightness = Double(model.settings.lighting.brightness) }
+        .onAppear {
+            brightness = Double(model.settings.lighting.brightness)
+            syncIdle(model.snapshot.readings)
+        }
         .task { if model.canConfigure && (HIDDevices.permissionGranted() || model.helperConnected) { model.readHardware() } }
         .onChange(of: model.canConfigure) { _, can in if can { model.readHardware() } }
         .onChange(of: model.settings.lighting.brightness) { _, value in if !dragging { brightness = Double(value) } }
-        .onChange(of: idle) { _, value in
-            guard !syncingIdle, let command = try? RazerCommand.idle(seconds: value) else { return }
-            idleWork?.cancel()
-            let work = DispatchWorkItem { model.apply(command) }
-            idleWork = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
+        .onChange(of: brightness) { _, value in
+            brightnessPreview?.cancel()
+            guard UInt8(value) != model.settings.lighting.brightness else { return }
+            brightnessPreview = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(100))
+                guard !Task.isCancelled else { return }
+                lighting.wrappedValue.brightness = UInt8(value)
+                if !model.helperConnected { model.apply(.brightness(UInt8(value))) }
+            }
         }
-        .onChange(of: model.snapshot.readings) { _, values in
-            syncingIdle = true
-            if let s = values["Idle seconds"], let value = Int(s) { idle = value }
-            DispatchQueue.main.async { syncingIdle = false }
+        .onChange(of: model.snapshot.readings) { _, readings in syncIdle(readings) }
+    }
+
+    private var idleLabel: String {
+        idle % 60 == 0 ? "\(idle / 60) min" : "\(idle / 60) min \(idle % 60) sec"
+    }
+
+    private func syncIdle(_ readings: [String: String]) {
+        guard idleWork == nil, let raw = readings["Idle seconds"], let value = Int(raw),
+              (60...900).contains(value) else { return }
+        idle = value
+    }
+
+    private func changeIdle(by seconds: Int) {
+        let next = min(900, max(60, idle + seconds))
+        guard next != idle, let command = try? RazerCommand.idle(seconds: next) else { return }
+        idle = next
+        idleWork?.cancel()
+        let work = DispatchWorkItem {
+            idleWork = nil
+            model.apply(command)
         }
+        idleWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
     }
 }
 

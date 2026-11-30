@@ -26,10 +26,10 @@ the background helper, the virtual-output bridge, the `protype` CLI, both launch
 property lists, and the pinned virtual-HID installer package.
 
 The build signs with the first "Apple Development" identity in your keychain so
-macOS privacy approvals and launchd's code requirement survive rebuilds. With no
-identity it falls back to ad-hoc signing, which must be re-approved after every
-build (and launchd refuses to start a re-signed service until it is re-registered:
-use **Restart service** on the Setup page). Override with `SIGN_IDENTITY="name"`.
+macOS privacy approvals and launchd's code requirement survive rebuilds. Specify
+`SIGN_IDENTITY="name"` to use a different certificate, or `SIGN_IDENTITY=-` for
+ad-hoc signing. Ad-hoc builds require new approvals and **Restart service** on
+the Setup page after rebuilding.
 
 ## Install
 
@@ -72,14 +72,17 @@ Bluetooth. An override is available on the Setup page.
 
 ## Use
 
-- **Keyboard:** select a key, choose its action, and Save. Add output keys to build
-  a chord. The additional-key picker covers keypad, media, and mouse-button usages.
+- **Keyboard:** select a key in the 104-key layout, then choose its action. Add
+  output keys or record a shortcut to build a chord. The Mac layout preset swaps
+  Option and Command, and the Caps Lock menu offers Escape and Control.
 - **Alternate layer:** choose an ordinary trigger key. Physical Fn is not treated
   as independently remappable until verified.
 - **Macros:** record (only when requested; recording suppresses typing and turns
   remapping on) or create key-down/up steps by hand. Every press needs a release.
-- **Profiles:** assign application bundle IDs for automatic switching. Import and
-  export versioned JSON. Profile changes cancel running macros and release outputs.
+- **Profiles:** add applications or enter bundle IDs for automatic switching.
+  A key binding can select or cycle profiles while the app is closed. Profile
+  changes cancel running macros and release outputs. Imports and exports use
+  versioned JSON.
 - **Lighting & Power:** readings sit in a status panel; controls apply as you change
   them and are kept by the background service (applied at startup, on reconnect, and
   with the app closed). Effects: static white, the firmware's breathing, **Reactive
@@ -88,7 +91,7 @@ Bluetooth. An override is available on the Setup page.
   **Candle** (gentle flicker). The keyboard has a single white zone and refuses
   per-key frames, so spatial effects such as wave or checkerboard are not possible
   on this hardware. Battery is shown raw, not as a percentage.
-- **Menu bar:** status, the remapping switch, the profile, and Settings.
+- **Menu bar:** status, raw battery and charging readings, remapping, and profile selection.
 
 Quitting the app does not stop remapping. Turn remapping off with the switch, or
 press **Control + Option + Escape** on the Razer: that releases the keyboard and
@@ -97,9 +100,11 @@ keeps it released until you turn remapping on again in the app.
 ## Command line
 
 The CLI is inside the bundle at `Contents/Library/Helpers/protype` (the helper itself
-is `Contents/Library/Helpers/ProTypeUltraHelper.app`; also at
-`.build/release/protype` after `make build`). Hardware commands need Input
-Monitoring for the hosting terminal and work while remapping is active.
+is `Contents/Library/Helpers/ProTypeUltraHelper.app`). Use the bundled CLI to
+send hardware commands through the helper while remapping is active. When the
+helper is absent, direct hardware access requires Input Monitoring for the
+hosting terminal. For `enable`, `disable`, or `configure`, turn on
+**Allow CLI configuration** under **Setup → This app**.
 
 ```sh
 protype list                        # connected Razer keyboards
@@ -127,15 +132,16 @@ and the shared Karabiner component (its own uninstaller is printed at the end).
 
 ## Security model
 
-- The helper runs as root and accepts configuration only from processes signed by
-  the same team as the helper with the app's or CLI's identifier, checked against
-  the peer's audit token on every connection. A program merely running as you
-  cannot push a profile that types. Ad-hoc builds cannot verify peers; the Setup
-  page shows a warning and only the logged-in-user check applies.
-- Status queries are answered for any local user; they contain state strings and
-  the active profile name only. Hardware reads and writes from the app and CLI go
-  through the helper (same signed-peer rule), which owns the keyboard's control
-  interface so animations and manual changes never interleave on the wire.
+- The root helper checks the connection's audit token and requires the caller to
+  be signed by the helper's Apple team or with the same self-signed certificate.
+  Only the app can open a session, record input, or change the CLI opt-in. To
+  enable CLI configuration, turn on **Allow CLI configuration** in **Setup →
+  This app** and use the signed CLI shipped with the app.
+- Any local user can request status. The logged-in user's app and CLI can send
+  allowlisted hardware commands. The helper serializes those commands with its
+  lighting writes and checks the signature of the virtual output binary before
+  launching it as root. Ad-hoc builds check peer identifiers without
+  authenticating them. Setup flags those builds.
 - Reactive typing records only the time of the last keypress, never which key.
 - Launch actions open application bundles only, as your user. Text actions run as
   your user through Accessibility. Macro and text contents are stored in plain
@@ -144,8 +150,7 @@ and the shared Karabiner component (its own uninstaller is printed at the end).
 - Everything typed on the Razer passes through the helper, as with any remapper.
   Normal operation never logs it; recording is explicit and diagnostics exclude it.
 - The virtual-HID package is pinned by SHA-256 and checked against Apple's
-  notarization before install. The helper and bridge are hardened-runtime binaries
-  with library validation.
+  notarization before install. The app, helper, CLI, and bridge are signed with hardened runtime.
 
 ## Verification
 

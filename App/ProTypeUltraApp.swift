@@ -60,6 +60,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         MenuBarExtra {
             Text(model.settings.remappingEnabled ? model.helperStatus : "Remapping is off").font(.caption)
             Text(model.deviceLabel).font(.caption)
+            if let battery = model.snapshot.readings["Battery (raw, unvalidated)"] { Text("Battery (raw): \(battery)").font(.caption) }
             if let charging = model.snapshot.readings["Charging"] { Text("Charging: \(charging)").font(.caption) }
             Divider()
             Toggle("Remapping", isOn: $model.settings.remappingEnabled)

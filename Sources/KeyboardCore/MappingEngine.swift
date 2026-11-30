@@ -2,7 +2,8 @@ import Foundation
 
 public enum Output: Equatable {
     case key(Key, Bool)
-    case pointer(Int, Int, Int)
+    case pointer(Int, Int, Int, Int)
+    case switchProfile(UUID?)
     case userAction(ActionKind, String)
 }
 
@@ -12,7 +13,12 @@ public final class MappingEngine {
     public private(set) var profile: Profile
     public private(set) var physical = Set<Key>()
     private var owners: [String: Set<Key>] = [:]
-    private var activeBindings: [Key: Binding] = [:]
+    private struct PointerRepeat {
+        var output: Output
+        var due: Double
+    }
+    private var pointers: [Key: PointerRepeat] = [:]
+    private static let pointerInterval = 0.016
     private struct Playback {
         var macro: Macro
         var source: Key
@@ -22,17 +28,20 @@ public final class MappingEngine {
         var due: Double
     }
     private var playbacks: [Playback] = []
-    /// True while a macro has steps left. Only then does `tick` have work, so the
-    /// helper runs its fast timer only meanwhile.
-    public var playing: Bool { !playbacks.isEmpty }
+    /// True while a macro or held pointer binding requires fast ticks.
+    public var playing: Bool { !playbacks.isEmpty || !pointers.isEmpty }
     public init(profile: Profile = Profile()) { self.profile = profile }
 
     public func setProfile(_ value: Profile) -> [Output] {
-        let output = reset(); profile = value; return output
+        let held = physical
+        let output = reset()
+        physical = held
+        profile = value
+        return output
     }
     public func reset() -> [Output] {
         let keys = Set(owners.values.flatMap { $0 })
-        owners.removeAll(); activeBindings.removeAll(); playbacks.removeAll(); physical.removeAll()
+        owners.removeAll(); pointers.removeAll(); playbacks.removeAll(); physical.removeAll()
         return ordered(keys, down: false).map { .key($0, false) }
     }
     private func ordered(_ keys: Set<Key>, down: Bool) -> [Key] {
@@ -54,7 +63,7 @@ public final class MappingEngine {
         let owner = "physical:\(key.id)"
         if !down {
             guard physical.remove(key) != nil else { return [] }
-            activeBindings.removeValue(forKey: key)
+            pointers.removeValue(forKey: key)
             var result = change(owner, to: [])
             let stopped = playbacks.filter { $0.source == key && $0.macro.mode == .whileHeld }
             playbacks.removeAll { $0.source == key && $0.macro.mode == .whileHeld }
@@ -67,12 +76,15 @@ public final class MappingEngine {
         let binding = profile.bindings.first { $0.source == key && $0.alternate == alternate } ??
             (alternate ? profile.bindings.first { $0.source == key && !$0.alternate } : nil)
         guard let binding else { return change(owner, to: [key]) }
-        activeBindings[key] = binding
         switch binding.kind {
         case .disabled: return []
         case .keys: return change(owner, to: Set(binding.keys))
         case .text, .launch: return [.userAction(binding.kind, binding.text)]
-        case .pointer: return [.pointer(binding.dx, binding.dy, binding.scroll)]
+        case .pointer:
+            let output = Output.pointer(binding.dx, binding.dy, binding.scroll, binding.hscroll)
+            pointers[key] = PointerRepeat(output: output, due: now + Self.pointerInterval)
+            return [output]
+        case .switchProfile: return [.switchProfile(binding.targetProfileID)]
         case .macro:
             guard let macro = profile.macros.first(where: { $0.id == binding.macroID }) else { return [] }
             if macro.mode == .toggle {
@@ -89,8 +101,14 @@ public final class MappingEngine {
     }
     public func tick(now: Double) -> [Output] {
         var output: [Output] = []
+        for (key, pointer) in pointers where pointer.due <= now {
+            output.append(pointer.output)
+            let next = pointer.due + Self.pointerInterval
+            pointers[key]?.due = next > now ? next : now + Self.pointerInterval
+        }
         var remaining: [Playback] = []
         for var playback in playbacks {
+            if now - playback.due > 0.5 { playback.due = now }
             var finished = false
             var budget = 128 // Keep a zero-delay macro from monopolizing the input loop.
             while playback.due <= now && budget > 0 {
@@ -111,7 +129,7 @@ public final class MappingEngine {
                     }
                     if !repeats { output += change(playback.owner, to: []); finished = true; break }
                     playback.index = 0
-                    playback.due += 0.01 // Minimum gap between repeated sequences.
+                    playback.due = max(playback.due, now) + 0.01 // Minimum gap between repeated sequences.
                 }
                 playback.due += Double(playback.macro.steps[playback.index].delayMS) / 1000
             }

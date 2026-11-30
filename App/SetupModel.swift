@@ -63,6 +63,7 @@ enum VirtualHID {
     @Published var ready = false
     @Published var message = ""
     private var refreshing = false
+    private var restarting = false
     /// pkgutil and systemextensionsctl are separate programs; once both report the
     /// driver installed and active they are asked again only every minute, not on
     /// every 4-second refresh.
@@ -87,7 +88,7 @@ enum VirtualHID {
         }
         Task.detached(priority: .userInitiated) {
             var probe = Probe()
-            probe.inApplications = Bundle.main.bundleURL.path.hasPrefix("/Applications/")
+            probe.inApplications = Bundle.main.bundleURL.standardizedFileURL.path == "/Applications/ProTypeUltra.app"
             if let cached {
                 probe.packageVersion = cached.package; probe.extensionState = cached.extensionState
             } else {
@@ -140,7 +141,7 @@ enum VirtualHID {
         else { helperDetail = model.helperStatus }
         items.append(SetupItem(id: "inputHelper", title: "Keyboard capture allowed for Pro Type Ultra Helper", detail: helperDetail, done: helperOK, actionTitle: helperOK ? nil : "Reveal helper + open Accessibility", action: { Self.revealHelperForDrop() }, secondaryTitle: "Copy helper path", secondaryAction: { Self.copyHelperPath() }))
         if let helper = model.helper, !helper.peerVerification {
-            items.append(SetupItem(id: "peer", title: "Helper cannot verify who controls it", detail: "This build is not signed with a team identity, so any program running as you could push a profile to the helper. Rebuild with an Apple Development or self-signed identity (see README) to enforce signed-peer checks.", done: false, optional: true))
+            items.append(SetupItem(id: "peer", title: "Helper cannot verify who controls it", detail: "An ad-hoc signature cannot authenticate app or CLI identifiers, so other programs running as you can impersonate them. Rebuild with an Apple Development or self-signed identity (see README) to enforce signed-peer checks.", done: false, optional: true))
         }
         items.append(SetupItem(id: "accessibility", title: "Accessibility (optional, for text insertion)", detail: p.accessibility ? "Granted." : "Only needed for \"Insert text\" actions. Launching applications and all remapping work without it.", done: p.accessibility, optional: true, actionTitle: p.accessibility ? nil : "Request", action: { _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary) }))
         self.items = items
@@ -197,12 +198,21 @@ enum VirtualHID {
     }
     /// Input Monitoring changes apply to a process only after it restarts.
     func relaunch() {
+        do { try relaunch(at: Bundle.main.bundleURL) }
+        catch { message = error.localizedDescription }
+    }
+
+    private func relaunch(at url: URL) throws {
         let relaunch = Process()
         relaunch.executableURL = URL(fileURLWithPath: "/bin/sh")
-        relaunch.arguments = ["-c", "while kill -0 \(getpid()) 2>/dev/null; do sleep 0.2; done; exec /usr/bin/open \"\(Bundle.main.bundlePath)\""]
-        try? relaunch.run()
+        relaunch.arguments = [
+            "-c", #"while kill -0 "$1" 2>/dev/null; do /bin/sleep 0.2; done; exec /usr/bin/open "$2""#,
+            "--", String(getpid()), url.path
+        ]
+        try relaunch.run()
         NSApp.terminate(nil)
     }
+
     func registerDaemons() {
         var problems: [String] = []
         for service in Daemons.all {
@@ -217,18 +227,23 @@ enum VirtualHID {
         if !problems.isEmpty { message = "Allow Pro Type Ultra in Login Items, then try again. (\(problems.joined(separator: " ")))" }
     }
     func restartDaemons() {
-        let problems = Daemons.restartAll()
-        if !problems.isEmpty { message = problems.joined(separator: " ") }
+        guard !restarting else { return }
+        restarting = true
+        Task {
+            let problems = await Task.detached(priority: .userInitiated) { Daemons.restartAll() }.value
+            restarting = false
+            if !problems.isEmpty { message = problems.joined(separator: " ") }
+        }
     }
     func removeLegacy() {
         // Also removes a root-owned 0.1 app copy in /Applications (installed with sudo);
         // a copy owned by the user is left alone.
         let shell = [
-            "launchctl bootout system/local.protypeultra.helper",
-            "launchctl bootout system/local.protypeultra.virtualhid",
-            "rm -f /Library/LaunchDaemons/local.protypeultra.helper.plist /Library/LaunchDaemons/local.protypeultra.virtualhid.plist",
-            "rm -f '/Library/Application Support/ProTypeUltra/protype-helper' '/Library/Application Support/ProTypeUltra/protype-output' '/Library/Application Support/ProTypeUltra/protype'",
-            "if [ -d /Applications/ProTypeUltra.app ] && [ \"$(stat -f %u /Applications/ProTypeUltra.app)\" = 0 ]; then rm -rf /Applications/ProTypeUltra.app; fi",
+            "/bin/launchctl bootout system/local.protypeultra.helper",
+            "/bin/launchctl bootout system/local.protypeultra.virtualhid",
+            "/bin/rm -f /Library/LaunchDaemons/local.protypeultra.helper.plist /Library/LaunchDaemons/local.protypeultra.virtualhid.plist",
+            "/bin/rm -f '/Library/Application Support/ProTypeUltra/protype-helper' '/Library/Application Support/ProTypeUltra/protype-output' '/Library/Application Support/ProTypeUltra/protype'",
+            "if [ -d /Applications/ProTypeUltra.app ] && [ \"$(/usr/bin/stat -f %u /Applications/ProTypeUltra.app)\" = 0 ]; then /bin/rm -rf /Applications/ProTypeUltra.app; fi",
             "exit 0"
         ].joined(separator: "; ")
         let quoted = shell.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
@@ -239,17 +254,15 @@ enum VirtualHID {
     func moveToApplications() {
         let source = Bundle.main.bundleURL
         let target = URL(fileURLWithPath: "/Applications/ProTypeUltra.app")
+        guard source.standardizedFileURL.path != target.path else { return }
         do {
             if FileManager.default.fileExists(atPath: target.path) { try FileManager.default.removeItem(at: target) }
             try FileManager.default.copyItem(at: source, to: target)
         } catch { message = "Could not copy the app: \(error.localizedDescription). Drag it to Applications in Finder instead."; return }
         // Launch Services would just re-activate this running instance if asked to
         // open the copy now, so relaunch after this process has exited.
-        let relaunch = Process()
-        relaunch.executableURL = URL(fileURLWithPath: "/bin/sh")
-        relaunch.arguments = ["-c", "while kill -0 \(getpid()) 2>/dev/null; do sleep 0.2; done; exec /usr/bin/open \"\(target.path)\""]
-        do { try relaunch.run() } catch { message = "Copied to Applications. Open it from there: \(error.localizedDescription)"; return }
-        NSApp.terminate(nil)
+        do { try relaunch(at: target) }
+        catch { message = "Copied to Applications. Open it from there: \(error.localizedDescription)" }
     }
     static var helperAppURL: URL { Bundle.main.bundleURL.appendingPathComponent("Contents/Library/Helpers/ProTypeUltraHelper.app") }
     static func revealHelperForDrop() {
