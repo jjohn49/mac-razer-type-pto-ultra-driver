@@ -20,6 +20,8 @@ import KeyboardHID
     @Published var launchAtLogin = SMAppService.mainApp.status == .enabled
     /// True once the helper has answered (or refused) the first status request.
     @Published var initialSyncDone = false
+    /// A settings page the menu bar asked the window to show.
+    @Published var requestedPage: Page?
 
     private var recordingHeld = Set<Key>()
     private var lastRecordedTime: Double?
@@ -38,9 +40,25 @@ import KeyboardHID
     private var lastHardwareAttempt: Double?
     private var hardwareReadPending = false
     private var pushPending = false
+    /// The last push did not reach the helper; it is sent again once the helper answers.
+    private var pushFailed = false
     private var lastPushCompleted = -10.0
     private var lastSyncedConfiguration: HelperConfiguration?
     private var subscriptions = Set<AnyCancellable>()
+
+    #if DEBUG
+    /// Sample state for SwiftUI previews. Never loads or saves settings, never talks
+    /// to the background service, and starts no timers.
+    init(preview settings: KeyboardCore.Settings, snapshot: HardwareSnapshot, devices: [DeviceInfo], helper: HelperReply?) {
+        loadFailed = true
+        self.settings = settings
+        self.snapshot = snapshot
+        self.devices = devices
+        self.helper = helper
+        snapshotDate = Date()
+        initialSyncDone = true
+    }
+    #endif
 
     init() {
         do { settings = try ProfileStore.load() } catch { loadFailed = true; message = "Cannot load settings: \(error.localizedDescription). Import a valid backup before saving." }
@@ -128,7 +146,12 @@ import KeyboardHID
                 guard let self else { return }
                 self.pushPending = false
                 self.lastPushCompleted = ProcessInfo.processInfo.systemUptime
-                if case .success = result { self.lastSyncedConfiguration = sent }
+                if case .success = result {
+                    self.lastSyncedConfiguration = sent
+                    self.pushFailed = false
+                } else {
+                    self.pushFailed = true
+                }
                 self.absorb(result)
             }
         }
@@ -215,6 +238,12 @@ import KeyboardHID
                 lastHelperDeviceID = reply.deviceID
                 refreshDevices()
             }
+            // A change made while the helper was unreachable would otherwise wait for
+            // the next edit, and clicking the same choice again changes nothing.
+            if pushFailed && !pushPending && initialSyncDone
+                && ProcessInfo.processInfo.systemUptime - lastPushCompleted > 2 {
+                pushConfiguration()
+            }
         case .failure(let error):
             let text = error.localizedDescription
             if helper != nil { helper = nil }
@@ -291,6 +320,27 @@ import KeyboardHID
             }
         }
     }
+    /// Lighting changes from any screen. Touching lighting hands it to the background
+    /// service, which keeps it from then on.
+    func updateLighting(_ change: (inout LightingSettings) -> Void) {
+        var next = settings.lighting
+        change(&next)
+        next.managed = true
+        settings.lighting = next
+        // The keyboard should answer a click at once, so lighting skips the settings
+        // debounce, which exists so typing in a field does not save per keystroke.
+        if initialSyncDone && !loadFailed && configuration != lastSyncedConfiguration {
+            pushWork?.cancel()
+            pushConfiguration()
+        }
+    }
+
+    /// Without the background service nothing else writes brightness, so send it directly.
+    func setBrightness(_ value: UInt8) {
+        updateLighting { $0.brightness = value }
+        if !helperConnected { apply(.brightness(value)) }
+    }
+
     private var pendingCommand: RazerCommand?
     /// Writes one setting. Calls while a write is in flight are coalesced: only the
     /// latest value is sent afterwards, so a dragged slider does not queue up.
