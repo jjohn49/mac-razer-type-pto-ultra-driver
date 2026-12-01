@@ -16,6 +16,23 @@ public final class LightingService {
         case failed(Double)
     }
 
+    /// What the last frame's write did, for the trace.
+    private enum FrameNote: CustomStringConvertible {
+        case unchanged
+        case throttled(Double)
+        case sent(Int, took: Double)
+        case failed
+
+        var description: String {
+            switch self {
+            case .unchanged: "same"
+            case .throttled(let wait): "throttled(\(Int(wait * 1000))ms)"
+            case .sent(let raw, let took): "SENT \(raw) in \(String(format: "%.1f", took * 1000))ms"
+            case .failed: "FAILED"
+            }
+        }
+    }
+
     private let queue = DispatchQueue(label: "local.protypeultra.lighting", qos: .userInteractive)
     private let transportFactory: TransportFactory
     private let clock: () -> Double
@@ -36,6 +53,9 @@ public final class LightingService {
     private var consecutiveFailures = 0
     // Exposed internally for deterministic unit tests.
     internal private(set) var scheduledDelay: Double?
+    // Trace only: when the pending tick should fire, and what the last write did.
+    private var tickDeadline: Double?
+    private var frameNote = FrameNote.unchanged
     // Animation state, all in perceptual 0…1 space.
     private var level = 1.0
     private var flameWalk = 0.0
@@ -43,11 +63,15 @@ public final class LightingService {
     private var nextFlameChange = 0.0
     private var phases = (0..<3).map { _ in Double.random(in: 0..<(2 * .pi)) }
 
-    /// The HyperSpeed 2.4 GHz receiver needs ~120 ms per control command, so pace
-    /// wireless animations at 8 Hz (125 ms) to avoid saturating the RF link.
-    private var frameInterval: Double { wireless ? 1.0 / 8 : 1.0 / 30 }
-    /// Coalesce tiny intermediate brightness steps on wireless while always hitting exact endpoints.
-    private static let wirelessMinStep = 4
+    /// Animation frames are fire-and-forget writes with no reply to wait for. They run at
+    /// 30 Hz over USB and the HyperSpeed receiver alike, as before the security rework:
+    /// 15 Hz made a reactive fade's dim end visibly step, and 8 Hz did the same to candle.
+    /// Every change goes out; skipping small steps made a fade stall and then snap off.
+    private let frameInterval = 1.0 / 30
+    /// How long reactive lighting stays full after the last key goes down or up. Longer
+    /// than the ordinary gaps between keystrokes, so the light holds steady while you
+    /// type and fades only once you pause.
+    private static let typingHold = 0.5
     private static let maxTransportFailuresBeforeDrop = 3
     /// The LED driver is roughly linear in power; eyes are not. Fading in this space
     /// keeps the steps even from dim to bright.
@@ -94,6 +118,7 @@ public final class LightingService {
     public func update(_ next: LightingSettings) {
         queue.async { [self] in
             guard next != settings else { return }
+            HelperLog.lighting.info("Lighting settings mode=\(next.mode.rawValue, privacy: .public) managed=\(next.managed) brightness=\(next.brightness) fade=\(next.fadeSeconds, format: .fixed(precision: 2)) idle=\(next.idleFraction, format: .fixed(precision: 2)) flicker=\(next.flicker, format: .fixed(precision: 2))")
             if next.mode != settings.mode || next.managed != settings.managed ||
                 (next.mode == .staticWhite && (next.brightness == 0) != (settings.brightness == 0)) {
                 applied = false
@@ -103,33 +128,59 @@ public final class LightingService {
         }
     }
 
-    /// Reactive lighting stays full while a key is held and fades after the last release.
+    /// Reactive lighting stays full while you type and fades once no key has gone down
+    /// or up for `typingHold`.
     public func keysChanged(anyHeld: Bool) {
         queue.async { [self] in
             let wasHeld = keysHeld
             keysHeld = anyHeld
             lastActivity = now
             guard settings.mode == .reactive, settings.managed, deviceID != nil else { return }
-            let atFull = abs(1.0 - level) < 0.001 && lastWritten == rawBrightness(1.0)
-            if anyHeld {
-                // Already at full brightness while typing continues: stop waking the timer.
-                if atFull {
-                    scheduledDelay = nil
-                    timer?.schedule(deadline: .distantFuture)
-                    return
-                }
-                let remaining = max(0, frameInterval - (now - lastWriteTime))
-                if scheduledDelay == nil || remaining < (scheduledDelay ?? .infinity) {
-                    scheduleTick(after: remaining)
-                }
-            } else if wasHeld || scheduledDelay == nil {
-                if atFull {
-                    scheduleTick(after: 0.12)
-                } else if scheduledDelay == nil {
-                    scheduleTick(after: max(0, frameInterval - (now - lastWriteTime)))
-                }
+            let action = reactToKeys(anyHeld: anyHeld, wasHeld: wasHeld)
+            HelperLog.trace.debug("key t=\(self.now, format: .fixed(precision: 3)) held=\(anyHeld ? 1 : 0) level=\(self.level, format: .fixed(precision: 3)) written=\(self.lastWritten) sinceWrite=\(self.now - self.lastWriteTime, format: .fixed(precision: 3)) -> \(action, privacy: .public) next=\(self.scheduledDelay ?? -1, format: .fixed(precision: 3))")
+        }
+    }
+
+    /// Schedules the frame a key change calls for. Returns what it did, for the trace.
+    private func reactToKeys(anyHeld: Bool, wasHeld: Bool) -> String {
+        // A mode apply or an error retry is pending. Never cancel it, which would leave
+        // the old effect on. A key press shows the keyboard is awake (a sleeping one
+        // answers 0x04), so bring the retry forward to the next frame.
+        if !applied || consecutiveFailures > 0 {
+            if scheduledDelay.map({ $0 > frameInterval }) ?? true {
+                scheduleTick(after: frameInterval)
+                return "retry next frame"
+            }
+            return "retry already due"
+        }
+        let atFull = abs(1.0 - level) < 0.001 && lastWritten == rawBrightness(1.0)
+        if anyHeld {
+            // Already at full brightness while typing continues: stop waking the timer.
+            if atFull {
+                scheduledDelay = nil
+                tickDeadline = nil
+                lastTick = 0
+                timer?.schedule(deadline: .distantFuture)
+                return "at full, timer off"
+            }
+            let remaining = max(0, frameInterval - (now - lastWriteTime))
+            if scheduledDelay == nil || remaining < (scheduledDelay ?? .infinity) {
+                scheduleTick(after: remaining)
+                return "rise"
+            }
+            return "frame already due"
+        } else if wasHeld || scheduledDelay == nil {
+            if atFull {
+                // The fade after the hold starts with a one-frame step, not one spanning it.
+                lastTick = 0
+                scheduleTick(after: Self.typingHold)
+                return "hold"
+            } else if scheduledDelay == nil {
+                scheduleTick(after: max(0, frameInterval - (now - lastWriteTime)))
+                return "resume"
             }
         }
+        return "no change"
     }
 
     public func handleWake() {
@@ -148,11 +199,22 @@ public final class LightingService {
     public func exchange(_ packet: [UInt8]) throws -> [UInt8] {
         try queue.sync {
             guard let transport = try openIfNeeded() else { throw RazerError.unavailable("No configuration interface. Connect the USB cable or receiver.") }
+            // The animation stood still while this held the queue (about 120 ms per command
+            // over the receiver). It resumes a frame later, from where it stopped, rather
+            // than writing at once or jumping by the whole stall.
+            let started = now
+            defer {
+                lastWriteTime = now
+                lastTick = 0
+            }
+            let command = packet.count >= 8 ? String(format: "%02X:%02X", packet[6], packet[7]) : "?"
             do {
                 let response = try transport.exchange(packet)
                 consecutiveFailures = 0
+                HelperLog.trace.debug("proxy t=\(started, format: .fixed(precision: 3)) cmd=\(command, privacy: .public) took=\((self.now - started) * 1000, format: .fixed(precision: 1))ms ok")
                 return response
             } catch {
+                HelperLog.trace.debug("proxy t=\(started, format: .fixed(precision: 3)) cmd=\(command, privacy: .public) took=\((self.now - started) * 1000, format: .fixed(precision: 1))ms FAILED")
                 _ = handleError(error, context: "proxy exchange")
                 throw error
             }
@@ -163,7 +225,6 @@ public final class LightingService {
 
     internal func stepForTesting() -> Double? {
         queue.sync {
-            scheduledDelay = nil
             tick()
             return scheduledDelay
         }
@@ -192,10 +253,12 @@ public final class LightingService {
     private func scheduleTick(after delay: Double = 0) {
         guard settings.managed, deviceID != nil else {
             scheduledDelay = nil
+            tickDeadline = nil
             timer?.schedule(deadline: .distantFuture)
             return
         }
         scheduledDelay = delay
+        tickDeadline = now + delay
         let leeway: DispatchTimeInterval = delay >= 1 ? .milliseconds(100) : .milliseconds(3)
         timer?.schedule(deadline: .now() + delay, leeway: leeway)
     }
@@ -245,6 +308,11 @@ public final class LightingService {
     }
 
     private func tick() {
+        // The pending tick is this one. Whatever runs next must be scheduled again;
+        // a stale value here made key presses think a tick was already coming.
+        scheduledDelay = nil
+        let late = tickDeadline.map { now - $0 } ?? 0
+        tickDeadline = nil
         guard settings.managed, deviceID != nil else { return }
         guard (try? openIfNeeded()) != nil, let session else {
             scheduleTick(after: 2)
@@ -257,30 +325,54 @@ public final class LightingService {
             }
         }
         let now = now
-        let dt = lastTick == 0 ? frameInterval : min(0.25, now - lastTick)
-        lastTick = now
+        // Frames are scheduled one interval apart, so a longer gap is a pause (a hold, a
+        // proxied read). Resume with about a frame's step rather than jumping ahead.
+        let dt = lastTick == 0 ? frameInterval : min(frameInterval * 1.5, now - lastTick)
+        defer {
+            if settings.mode == .reactive || settings.mode == .candle {
+                HelperLog.trace.debug("frame t=\(now, format: .fixed(precision: 3)) \(self.settings.mode.rawValue, privacy: .public) held=\(self.keysHeld ? 1 : 0) sinceKey=\(now - self.lastActivity, format: .fixed(precision: 3)) dt=\(dt, format: .fixed(precision: 3)) late=\(late * 1000, format: .fixed(precision: 1))ms level=\(self.level, format: .fixed(precision: 3)) raw=\(self.rawBrightness(self.level)) \(self.frameNote, privacy: .public) next=\(self.scheduledDelay ?? -1, format: .fixed(precision: 3))")
+            }
+        }
         switch settings.mode {
         case .reactive:
-            // Target: full while a key is held and for a moment after, then the idle level. The level
-            // chases the target exponentially: a quick rise, then a long settle with no
-            // corner at the end.
-            let target = keysHeld || now - lastActivity < 0.12 ? 1.0 : settings.idleFraction
-            let tau = target > level ? 0.06 : max(0.2, settings.fadeSeconds / 3)
+            // Target: full while typing, then the idle level. The level chases it
+            // exponentially: a quick rise, and a fade that takes the same fraction off every
+            // frame, so its dim end steps down one level at a time. An eased curve that
+            // reached the target on time instead halved the light each frame at the end.
+            let target = keysHeld || now - lastActivity < Self.typingHold ? 1.0 : settings.idleFraction
             let settled = abs(target - level) < 0.001
+            // Too soon after the last write (a proxied read just used the link): wait
+            // without advancing, so the next frame is an ordinary step.
+            if !settled, let wait = frameWait(now) {
+                frameNote = .throttled(wait)
+                scheduleTick(after: wait)
+                return
+            }
+            lastTick = now
+            let tau = target > level ? 0.06 : max(0.2, settings.fadeSeconds / 3)
             level = settled ? target : level + (target - level) * (1 - exp(-dt / tau))
-            switch write(level, session, now: now, exact: settled) {
+            switch write(level, session, now: now) {
             case .ok:
                 if !settled {
                     scheduleTick(after: frameInterval)
-                } else if !keysHeld && target != settings.idleFraction {
-                    scheduleTick(after: max(0, 0.12 - (now - lastActivity)))
                 } else {
+                    // Holding steady, so the next change starts with a one-frame step
+                    // rather than one that spans the pause.
                     lastTick = 0
+                    if !keysHeld && target != settings.idleFraction {
+                        scheduleTick(after: max(0, Self.typingHold - (now - lastActivity)))
+                    }
                 }
             case .throttled(let delay), .failed(let delay):
                 scheduleTick(after: delay)
             }
         case .candle:
+            if let wait = frameWait(now) {
+                frameNote = .throttled(wait)
+                scheduleTick(after: wait)
+                return
+            }
+            lastTick = now
             // A flame: three slow waves plus a slowly wandering target. No per-frame noise.
             let t = now
             let waves = 0.5 * sin(2 * .pi * 0.37 * t + phases[0]) + 0.3 * sin(2 * .pi * 0.83 * t + phases[1]) + 0.2 * sin(2 * .pi * 1.31 * t + phases[2])
@@ -296,7 +388,8 @@ public final class LightingService {
                 scheduleTick(after: delay)
             }
         case .staticWhite, .breathing:
-            if case .failed(let delay) = write(1, session, now: now, confirmed: true, exact: true) {
+            lastTick = now
+            if case .failed(let delay) = write(1, session, now: now, confirmed: true) {
                 scheduleTick(after: delay)
             }
         }
@@ -311,7 +404,7 @@ public final class LightingService {
                 _ = try session.perform(.effect(.staticWhite))
             case .breathing: _ = try session.perform(.effect(.breathing))
             }
-            level = settings.mode == .reactive && !keysHeld && now - lastActivity >= 0.12 ? settings.idleFraction : 1
+            level = settings.mode == .reactive && !keysHeld && now - lastActivity >= Self.typingHold ? settings.idleFraction : 1
             let initial = rawBrightness(level)
             _ = try session.perform(.brightness(UInt8(initial)))
             lastWritten = initial
@@ -332,25 +425,32 @@ public final class LightingService {
         return Int((Double(settings.brightness) * pow(clamped, Self.gamma)).rounded())
     }
 
-    private func write(_ fraction: Double, _ session: RazerSession, now: Double, confirmed: Bool = false, exact: Bool = false) -> WriteOutcome {
-        let raw = rawBrightness(fraction)
-        if raw == lastWritten { return .ok }
-        if wireless && !confirmed && !exact && raw != 0 && raw != Int(settings.brightness) && abs(raw - lastWritten) < Self.wirelessMinStep {
-            return .ok
-        }
+    /// How long until a frame may go out, or nil if it may now. Frames stay most of an
+    /// interval apart on the wire, including after a proxied read.
+    private func frameWait(_ now: Double) -> Double? {
         let elapsed = now - lastWriteTime
-        guard confirmed || elapsed >= frameInterval * 0.9 else {
-            return .throttled(max(0.005, frameInterval - elapsed))
+        return elapsed < frameInterval * 0.9 ? max(0.005, frameInterval - elapsed) : nil
+    }
+
+    private func write(_ fraction: Double, _ session: RazerSession, now: Double, confirmed: Bool = false) -> WriteOutcome {
+        let raw = rawBrightness(fraction)
+        if raw == lastWritten { frameNote = .unchanged; return .ok }
+        if !confirmed, let wait = frameWait(now) {
+            frameNote = .throttled(wait)
+            return .throttled(wait)
         }
         do {
             let command = RazerCommand.brightness(UInt8(raw))
+            let started = clock()
             if confirmed { _ = try session.perform(command) }
             else { try session.send(command) }
+            frameNote = .sent(raw, took: clock() - started)
             lastWritten = raw
             lastWriteTime = now
             consecutiveFailures = 0
             return .ok
         } catch {
+            frameNote = .failed
             return .failed(handleError(error, context: "brightness write"))
         }
     }

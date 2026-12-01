@@ -193,7 +193,9 @@ public final class InputService {
                 service.lastDiscovery = -10
                 service.emit(service.engine.reset())
                 service.keysByInterface.removeAll()
-                service.watchHeld.removeAll()
+                // Reopen the reactive-lighting watchers rather than trusting handles from
+                // before sleep; the next update finds the keyboard again.
+                service.closeActivityWatch()
                 service.lighting.handleWake()
             default:
                 break
@@ -334,7 +336,9 @@ public final class InputService {
         watchedDeviceID = target
         guard let target else { return }
         lastWatchDiscovery = now
-        for d in HIDDevices.inputInterfaces(for: target) where IOHIDDeviceOpen(d, 0) == kIOReturnSuccess {
+        let interfaces = HIDDevices.inputInterfaces(for: target)
+        defer { HelperLog.lighting.info("Reactive key watch on \(target, privacy: .public): opened \(self.watchers.count) of \(interfaces.count) input interfaces") }
+        for d in interfaces where IOHIDDeviceOpen(d, 0) == kIOReturnSuccess {
             watchers.append(d)
             let context = Unmanaged.passUnretained(self).toOpaque()
             IOHIDDeviceRegisterInputValueCallback(d, { context, _, _, value in
