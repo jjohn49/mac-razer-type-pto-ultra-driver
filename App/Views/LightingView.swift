@@ -78,8 +78,7 @@ struct LightingView: View {
             brightnessPreview = Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(100))
                 guard !Task.isCancelled else { return }
-                lighting.wrappedValue.brightness = UInt8(value)
-                if !model.helperConnected { model.apply(.brightness(UInt8(value))) }
+                model.setBrightness(UInt8(value))
             }
         }
         .onChange(of: model.snapshot.readings) { _, readings in syncIdle(readings) }
@@ -117,7 +116,9 @@ struct KeyboardStatusPanel: View {
     private var facts: [Fact] {
         let r = model.snapshot.readings
         var facts: [Fact] = []
-        if let v = r["Battery (raw, unvalidated)"] { facts.append(Fact(id: "Battery", value: "raw \(v)")) }
+        if let v = r["Battery (raw, unvalidated)"] {
+            facts.append(Fact(id: "Battery", value: model.batteryPercent.map { "about \($0)% (raw \(v))" } ?? "raw \(v)"))
+        }
         if let v = r["Charging"] { facts.append(Fact(id: "Charging", value: v)) }
         if let v = r["Brightness (raw)"] { facts.append(Fact(id: "Brightness", value: "\(v) of 255")) }
         if let v = r["Idle seconds"], let s = Int(v) { facts.append(Fact(id: "Sleeps after", value: s % 60 == 0 ? "\(s / 60) min" : "\(s) s")) }

@@ -58,24 +58,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         .windowResizability(.contentMinSize)
 
         MenuBarExtra {
-            Text(model.settings.remappingEnabled ? model.helperStatus : "Remapping is off").font(.caption)
-            Text(model.deviceLabel).font(.caption)
-            if let battery = model.snapshot.readings["Battery (raw, unvalidated)"] { Text("Battery (raw): \(battery)").font(.caption) }
-            if let charging = model.snapshot.readings["Charging"] { Text("Charging: \(charging)").font(.caption) }
-            Divider()
-            Toggle("Remapping", isOn: $model.settings.remappingEnabled)
-            if model.settings.profiles.count > 1 {
-                Picker("Profile", selection: $model.settings.selectedProfile) {
-                    ForEach(model.settings.profiles) { Text($0.name).tag($0.id) }
-                }
+            MenuBarPanel(openSettings: showWindow) { page in
+                model.requestedPage = page
+                showWindow()
             }
-            Divider()
-            Button("Settings…") { showWindow() }.keyboardShortcut(",")
-            Button("Quit Pro Type Ultra") { NSApp.terminate(nil) }.keyboardShortcut("q")
-            Text("Remapping keeps running after you quit.").font(.caption)
+            .environmentObject(model)
+            .environmentObject(setup)
         } label: {
-            Image(systemName: model.settings.remappingEnabled && model.capturing ? "keyboard.fill" : "keyboard")
+            MenuBarLabel(model: model)
         }
+        .menuBarExtraStyle(.window)
     }
 
     private func showWindow() {
@@ -86,10 +78,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 enum Page: String, CaseIterable, Identifiable {
-    case keyboard = "Keyboard", macros = "Macros", profiles = "Profiles", lighting = "Lighting & Power", setup = "Setup"
+    case overview = "Overview", keyboard = "Keyboard", macros = "Macros", profiles = "Profiles", lighting = "Lighting & Power", setup = "Setup"
     var id: String { rawValue }
     var icon: String {
         switch self {
+        case .overview: return "gauge.with.dots.needle.33percent"
         case .keyboard: return "keyboard"
         case .macros: return "record.circle"
         case .profiles: return "person.2"
@@ -102,7 +95,7 @@ enum Page: String, CaseIterable, Identifiable {
 struct MainView: View {
     @EnvironmentObject var model: AppModel
     @EnvironmentObject var setup: SetupModel
-    @State private var page: Page? = .keyboard
+    @State private var page: Page? = .overview
     @State private var routed = false
     var body: some View {
         NavigationSplitView {
@@ -111,32 +104,26 @@ struct MainView: View {
                     .badge(page == .setup && !setup.ready ? Text("!") : nil)
             }
             .navigationTitle("Pro Type Ultra")
-            .safeAreaInset(edge: .bottom) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Toggle("Remapping", isOn: $model.settings.remappingEnabled).toggleStyle(.switch)
-                    Label(model.settings.remappingEnabled ? (model.capturing ? "Active" : "Not active") : "Off",
-                          systemImage: model.settings.remappingEnabled && model.capturing ? "checkmark.circle.fill" : "pause.circle")
-                        .foregroundStyle(model.settings.remappingEnabled && model.capturing ? .green : .secondary)
-                    Text(model.deviceLabel).font(.caption).foregroundStyle(.secondary)
-                    Text(setup.summary).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                }
-                .padding()
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(.bar)
-            }
+            .navigationSplitViewColumnWidth(min: 200, ideal: 220)
+            .safeAreaInset(edge: .top) { SidebarDeviceHeader() }
+            .safeAreaInset(edge: .bottom) { SidebarRemappingCard() }
         } detail: {
-            VStack(alignment: .leading, spacing: 12) {
-                if (page ?? .keyboard) != .setup {
-                    HStack {
+            let current = page ?? .overview
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 12) {
+                    Text(current.rawValue).font(.title2.weight(.bold))
+                    Spacer()
+                    if current != .setup {
+                        if !setup.ready { Button("Finish Setup", systemImage: "exclamationmark.circle") { page = .setup } }
+                        // Pages edit this profile; the helper may be using another one for the app in front.
                         Picker("Profile", selection: $model.settings.selectedProfile) {
                             ForEach(model.settings.profiles) { Text($0.name).tag($0.id) }
-                        }.frame(maxWidth: 320)
-                        Spacer()
-                        if !setup.ready { Button("Finish setup", systemImage: "exclamationmark.circle") { page = .setup } }
+                        }
+                        .fixedSize()
                     }
-                    Divider()
                 }
-                switch page ?? .keyboard {
+                switch current {
+                case .overview: OverviewView(page: $page)
                 case .keyboard: KeyboardView()
                 case .macros: MacrosView()
                 case .profiles: ProfilesView()
@@ -145,14 +132,93 @@ struct MainView: View {
                 }
             }.padding(20)
         }
-        .task { setup.refresh(model: model) }
-        .onReceive(Timer.publish(every: 4, on: .main, in: .common).autoconnect()) { _ in setup.refresh(model: model) }
-        .onChange(of: setup.items.isEmpty) { _, empty in
-            // First checklist result decides the landing page: unfinished setup opens Setup.
-            if !empty && !routed { routed = true; if !setup.ready { page = .setup } }
+        .task {
+            setup.refresh(model: model)
+            // The menu bar may have filled the checklist before this window existed.
+            routeToSetupIfUnfinished()
         }
+        .onReceive(Timer.publish(every: 4, on: .main, in: .common).autoconnect()) { _ in setup.refresh(model: model) }
+        .onChange(of: setup.items.isEmpty) { _, _ in routeToSetupIfUnfinished() }
+        // The menu bar asks for a page (for example Setup) before showing the window.
+        .onAppear(perform: takeRequestedPage)
+        .onChange(of: model.requestedPage) { _, _ in takeRequestedPage() }
         .alert("Pro Type Ultra", isPresented: Binding(get: { !model.message.isEmpty }, set: { if !$0 { model.message = "" } })) {
             Button("OK") { model.message = "" }
         } message: { Text(model.message) }
+    }
+
+    /// The first checklist result decides the landing page: unfinished setup opens
+    /// Setup, unless a page was asked for.
+    private func routeToSetupIfUnfinished() {
+        guard !setup.items.isEmpty, !routed else { return }
+        routed = true
+        if !setup.ready { page = .setup }
+    }
+
+    private func takeRequestedPage() {
+        guard let requested = model.requestedPage else { return }
+        model.requestedPage = nil
+        routed = true
+        page = requested
+    }
+}
+
+/// The keyboard at the top of the sidebar, so it stays in view on every page.
+private struct SidebarDeviceHeader: View {
+    @EnvironmentObject var model: AppModel
+    var body: some View {
+        HStack(spacing: 9) {
+            DeviceTile(size: 32, glow: model.backlightLevel, connected: model.automaticDevice != nil)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(model.automaticDevice?.product ?? "No keyboard")
+                    .font(.system(size: 13, weight: .semibold))
+                    .lineLimit(1)
+                HStack(spacing: 4) {
+                    if let percent = model.batteryPercent, model.automaticDevice != nil {
+                        Circle().fill(percent <= 20 ? Color.orange : Color.green).frame(width: 6, height: 6)
+                        Text("\(percent)%, \(model.connection?.short ?? "")")
+                    } else {
+                        Text(model.connection?.name ?? "Not connected")
+                    }
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 4)
+        .padding(.bottom, 10)
+    }
+}
+
+/// The remapping switch, kept in view on every page.
+private struct SidebarRemappingCard: View {
+    @EnvironmentObject var model: AppModel
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text("Remapping").font(.headline)
+                Spacer()
+                Toggle("Remapping", isOn: $model.settings.remappingEnabled)
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                    .controlSize(.small)
+            }
+            Label(status, systemImage: model.remappingActive ? "checkmark.circle.fill" : "pause.circle")
+                .font(.caption)
+                .foregroundStyle(model.remappingActive ? Color.green : Color.secondary)
+            Text("Keeps running after you quit")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .padding(10)
+    }
+    private var status: String {
+        model.settings.remappingEnabled ? (model.capturing ? "Active in \(model.activeProfile.name)" : "Not active") : "Off"
     }
 }

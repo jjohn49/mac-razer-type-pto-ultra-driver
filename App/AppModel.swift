@@ -20,6 +20,8 @@ import KeyboardHID
     @Published var launchAtLogin = SMAppService.mainApp.status == .enabled
     /// True once the helper has answered (or refused) the first status request.
     @Published var initialSyncDone = false
+    /// A settings page the menu bar asked the window to show.
+    @Published var requestedPage: Page?
 
     private var recordingHeld = Set<Key>()
     private var lastRecordedTime: Double?
@@ -35,12 +37,28 @@ import KeyboardHID
     private var lastHelperDeviceID: String?
     private var lastDeviceRefresh = -5.0
     private var hardwareDeviceID: String?
-    private var lastHardwareAttempt = -180.0
+    private var lastHardwareAttempt: Double?
     private var hardwareReadPending = false
     private var pushPending = false
+    /// The last push did not reach the helper; it is sent again once the helper answers.
+    private var pushFailed = false
     private var lastPushCompleted = -10.0
     private var lastSyncedConfiguration: HelperConfiguration?
     private var subscriptions = Set<AnyCancellable>()
+
+    #if DEBUG
+    /// Sample state for SwiftUI previews. Never loads or saves settings, never talks
+    /// to the background service, and starts no timers.
+    init(preview settings: KeyboardCore.Settings, snapshot: HardwareSnapshot, devices: [DeviceInfo], helper: HelperReply?) {
+        loadFailed = true
+        self.settings = settings
+        self.snapshot = snapshot
+        self.devices = devices
+        self.helper = helper
+        snapshotDate = Date()
+        initialSyncDone = true
+    }
+    #endif
 
     init() {
         do { settings = try ProfileStore.load() } catch { loadFailed = true; message = "Cannot load settings: \(error.localizedDescription). Import a valid backup before saving." }
@@ -128,7 +146,12 @@ import KeyboardHID
                 guard let self else { return }
                 self.pushPending = false
                 self.lastPushCompleted = ProcessInfo.processInfo.systemUptime
-                if case .success = result { self.lastSyncedConfiguration = sent }
+                if case .success = result {
+                    self.lastSyncedConfiguration = sent
+                    self.pushFailed = false
+                } else {
+                    self.pushFailed = true
+                }
                 self.absorb(result)
             }
         }
@@ -211,9 +234,15 @@ import KeyboardHID
             if helper != reply { helper = reply }
             if helperError != nil { helperError = nil }
             if connected || reply.deviceID != lastHelperDeviceID {
-                lastHardwareAttempt = -180
+                lastHardwareAttempt = nil
                 lastHelperDeviceID = reply.deviceID
                 refreshDevices()
+            }
+            // A change made while the helper was unreachable would otherwise wait for
+            // the next edit, and clicking the same choice again changes nothing.
+            if pushFailed && !pushPending && initialSyncDone
+                && ProcessInfo.processInfo.systemUptime - lastPushCompleted > 2 {
+                pushConfiguration()
             }
         case .failure(let error):
             let text = error.localizedDescription
@@ -237,39 +266,81 @@ import KeyboardHID
             hardwareDeviceID = id
             snapshot = HardwareSnapshot()
             snapshotDate = nil
-            lastHardwareAttempt = -180
+            lastHardwareAttempt = nil
         }
-        guard id != nil, helper?.hardwareAvailable == true || HIDDevices.permissionGranted() else { return }
+        guard let id, helper?.hardwareAvailable == true || HIDDevices.permissionGranted() else { return }
         if force {
             readHardware()
-        } else if !busy && ProcessInfo.processInfo.systemUptime - lastHardwareAttempt >= 180 {
-            readHardware()
+            return
+        }
+        let idle = max(0, CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown))
+        let kind = HardwarePollPolicy.nextPoll(
+            now: ProcessInfo.processInfo.systemUptime,
+            lastAttempt: lastHardwareAttempt,
+            hasSnapshot: snapshotDate != nil,
+            wireless: HIDDevices.isReceiver(deviceID: id),
+            idleSeconds: idle,
+            busy: busy,
+            force: false
+        )
+        switch kind {
+        case .none: break
+        case .full: readHardware()
+        case .batteryOnly: readHardware(batteryOnly: true)
         }
     }
 
     /// Reads over the control interface, which the helper never seizes, so
     /// remapping continues meanwhile.
-    func readHardware() {
-        guard !busy else { hardwareReadPending = true; return }
+    func readHardware(batteryOnly: Bool = false) {
+        guard !busy else {
+            if !batteryOnly { hardwareReadPending = true }
+            return
+        }
         busy = true
         lastHardwareAttempt = ProcessInfo.processInfo.systemUptime
         let id = automaticDevice?.id
         hardwareQueue.async { [weak self] in
-            let result = Result { try Hardware.read(deviceID: id) }
+            let result = Result {
+                batteryOnly ? try Hardware.readBattery(deviceID: id) : try Hardware.read(deviceID: id)
+            }
             DispatchQueue.main.async {
                 guard let self else { return }
                 defer { self.finishHardwareOperation() }
                 guard id == self.automaticDevice?.id else { return }
                 switch result {
-                case .success(let snapshot):
-                    self.snapshot = snapshot; self.snapshotDate = Date()
+                case .success(let partial):
+                    self.snapshot = batteryOnly ? self.snapshot.merging(partial) : partial
+                    self.snapshotDate = Date()
                     // Until the user touches lighting, mirror the keyboard's own brightness.
-                    if !self.settings.lighting.managed, let raw = snapshot.readings["Brightness (raw)"], let value = UInt8(raw) { self.settings.lighting.brightness = value }
-                case .failure(let error): self.message = error.localizedDescription
+                    if !batteryOnly, !self.settings.lighting.managed, let raw = partial.readings["Brightness (raw)"], let value = UInt8(raw) { self.settings.lighting.brightness = value }
+                case .failure(let error):
+                    if !batteryOnly { self.message = error.localizedDescription }
                 }
             }
         }
     }
+    /// Lighting changes from any screen. Touching lighting hands it to the background
+    /// service, which keeps it from then on.
+    func updateLighting(_ change: (inout LightingSettings) -> Void) {
+        var next = settings.lighting
+        change(&next)
+        next.managed = true
+        settings.lighting = next
+        // The keyboard should answer a click at once, so lighting skips the settings
+        // debounce, which exists so typing in a field does not save per keystroke.
+        if initialSyncDone && !loadFailed && configuration != lastSyncedConfiguration {
+            pushWork?.cancel()
+            pushConfiguration()
+        }
+    }
+
+    /// Without the background service nothing else writes brightness, so send it directly.
+    func setBrightness(_ value: UInt8) {
+        updateLighting { $0.brightness = value }
+        if !helperConnected { apply(.brightness(value)) }
+    }
+
     private var pendingCommand: RazerCommand?
     /// Writes one setting. Calls while a write is in flight are coalesced: only the
     /// latest value is sent afterwards, so a dragged slider does not queue up.

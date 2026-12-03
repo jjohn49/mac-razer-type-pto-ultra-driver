@@ -121,18 +121,11 @@ struct KeyboardView: View {
     }
 
     private func description(_ binding: KeyboardCore.Binding) -> String {
-        switch binding.kind {
-        case .keys: return binding.keys.map(\.label).joined(separator: " + ")
-        case .text: return "Insert text"
-        case .launch: return URL(fileURLWithPath: binding.text).lastPathComponent
-        case .macro: return model.profile.macros.first { $0.id == binding.macroID }?.name ?? "Missing macro"
-        case .pointer: return "Pointer / scroll"
-        case .switchProfile: return model.settings.profiles.first { $0.id == binding.targetProfileID }?.name ?? "Next profile"
-        case .disabled: return "Disabled"
-        }
+        model.summary(of: binding)
     }
 
-    private struct Keycap: Identifiable {
+    /// Shared with the Overview illustration so both draw the same keyboard.
+    struct Keycap: Identifiable {
         let key: Key
         let title: String
         let x: CGFloat
@@ -142,7 +135,7 @@ struct KeyboardView: View {
         var id: Key { key }
     }
 
-    private static let layout: [Keycap] = {
+    static let layout: [Keycap] = {
         var keys: [Keycap] = []
         func add(_ code: UInt32, _ x: CGFloat, _ y: CGFloat, _ width: CGFloat = 1, _ height: CGFloat = 1, _ title: String? = nil) {
             let key = Key(code)

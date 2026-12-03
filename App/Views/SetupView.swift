@@ -5,6 +5,7 @@ import KeyboardHID
 struct SetupView: View {
     @EnvironmentObject var model: AppModel
     @EnvironmentObject var setup: SetupModel
+    @AppStorage("menuBarShowsBattery") private var menuBarShowsBattery = true
     var body: some View {
         Form {
             Section {
@@ -29,6 +30,7 @@ struct SetupView: View {
             Section("This app") {
                 Toggle("Launch at login (menu bar only)", isOn: Binding(get: { model.launchAtLogin }, set: { model.setLaunchAtLogin($0) }))
                 Text("Recommended. Remapping runs in the background service either way; the app is only needed for per-application profiles, launching applications, and inserting text.").font(.caption).foregroundStyle(.secondary)
+                Toggle("Show battery in the menu bar", isOn: $menuBarShowsBattery)
                 Toggle("Allow CLI configuration", isOn: $model.settings.allowCLIConfiguration)
                 Button("Export diagnostics…") { model.exportDiagnostics(setup: setup.items) }
             }
