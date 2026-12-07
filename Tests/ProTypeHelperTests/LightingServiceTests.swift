@@ -8,6 +8,7 @@ private final class RecordingTransport: ReportTransport {
     var sent: [[UInt8]] = []
     var failSendError: Error?
     var failExchangeError: Error?
+    var replyStatus: UInt8 = 2
     /// Runs inside each exchange, for example to let a fake clock advance by its duration.
     var onExchange: (() -> Void)?
 
@@ -16,7 +17,7 @@ private final class RecordingTransport: ReportTransport {
         if let failExchangeError { throw failExchangeError }
         exchanged.append(request)
         var reply = request
-        reply[0] = 2 // OK status
+        reply[0] = replyStatus
         reply[88] = RazerCommand.checksum(reply)
         return reply
     }
@@ -450,16 +451,18 @@ final class LightingServiceTests: XCTestCase {
         XCTAssertEqual(transport.sent.last?[10], 0)
     }
 
-    func testWirelessPacesAnimationsAt30HzAndWakeReapplies() {
+    func testWirelessCandleUsesConfirmedWritesWithQuietGapAndWakeReapplies() throws {
         var now = 10.0
         var openCount = 0
         let transport = RecordingTransport()
+        transport.onExchange = { now += 0.12 }
         let service = LightingService(
             transportFactory: { _ in
                 openCount += 1
                 return (transport, true)
             },
-            clock: { now }
+            clock: { now },
+            wait: { now += $0 }
         )
         service.setDevice("635:USB:2", wireless: true)
         var settings = LightingSettings()
@@ -469,10 +472,20 @@ final class LightingServiceTests: XCTestCase {
         service.update(settings)
         service.flushForTesting()
 
-        let wirelessDelay = service.stepForTesting()
-        XCTAssertNotNil(wirelessDelay)
-        XCTAssertEqual(wirelessDelay ?? 0, 1.0 / 30.0, accuracy: 0.001)
+        // First tick applies mode + initial brightness and waits the quiet gap before animating.
+        let postApplyDelay = try XCTUnwrap(service.stepForTesting())
+        XCTAssertEqual(postApplyDelay, LightingService.wirelessCandleMinGap, accuracy: 0.001)
         XCTAssertEqual(openCount, 1)
+        XCTAssertTrue(transport.sent.isEmpty, "Wireless candle must not use unacknowledged fire-and-forget writes")
+
+        // Next frame runs a 120 ms confirmed exchange and leaves >= 40 ms quiet gap (~6 Hz total).
+        now += postApplyDelay + 0.001
+        let frameStart = now
+        let nextDelay = try XCTUnwrap(service.stepForTesting())
+        XCTAssertGreaterThanOrEqual(nextDelay, LightingService.wirelessCandleMinGap - 0.001)
+        XCTAssertEqual((now - frameStart) + nextDelay, LightingService.wirelessCandleInterval, accuracy: 0.002)
+        XCTAssertTrue(transport.sent.isEmpty)
+        XCTAssertGreaterThanOrEqual(transport.exchanged.count, 3)
 
         // System wake drops transport and forces re-open + re-apply of mode & brightness.
         transport.exchanged.removeAll()
@@ -484,12 +497,35 @@ final class LightingServiceTests: XCTestCase {
         XCTAssertEqual(transport.exchanged.count, 2)
     }
 
+    func testWiredCandleStaysAt30HzFireAndForget() throws {
+        var now = 10.0
+        let transport = RecordingTransport()
+        let service = LightingService(
+            transportFactory: { _ in (transport, false) },
+            clock: { now },
+            wait: { now += $0 }
+        )
+        service.setDevice("631:USB:1", wireless: false)
+        var settings = LightingSettings()
+        settings.managed = true
+        settings.mode = .candle
+        settings.brightness = 200
+        service.update(settings)
+        service.flushForTesting()
+
+        let delay = try XCTUnwrap(service.stepForTesting())
+        XCTAssertEqual(delay, 1.0 / 30.0, accuracy: 0.001)
+        now += delay + 0.001
+        _ = service.stepForTesting()
+        XCTAssertFalse(transport.sent.isEmpty, "Wired candle should stay fire-and-forget at 30 Hz")
+    }
+
     /// Skipping small steps suits a reactive fade but makes a flame lurch: over the
-    /// receiver, candle must send every change, however small.
+    /// receiver, candle must still send every change, however small.
     func testWirelessCandleSendsSmallSteps() {
         var now = 10.0
         let transport = RecordingTransport()
-        let service = LightingService(transportFactory: { _ in (transport, true) }, clock: { now })
+        let service = LightingService(transportFactory: { _ in (transport, true) }, clock: { now }, wait: { now += $0 })
         service.setDevice("635:USB:2", wireless: true)
         var settings = LightingSettings()
         settings.managed = true
@@ -499,13 +535,137 @@ final class LightingServiceTests: XCTestCase {
         service.update(settings)
         service.flushForTesting()
 
-        for _ in 0..<300 {
+        for _ in 0..<180 {
             _ = service.stepForTesting()
-            now += 1.0 / 30
+            now += LightingService.wirelessCandleInterval
         }
-        let values = transport.sent.map { Int($0[10]) }
+        let values = transport.exchanged.filter { $0[6] == 0x0F && $0[7] == 0x04 }.map { Int($0[10]) }
         let smallSteps = zip(values, values.dropFirst()).filter { (1..<4).contains(abs($1 - $0)) }
         XCTAssertFalse(smallSteps.isEmpty, "Candle over the receiver should not drop changes smaller than 4")
+    }
+
+    func testWirelessCandlePausesWhenIdleAndWakesOnKeyPress() throws {
+        var now = 10.0
+        let transport = RecordingTransport()
+        let service = LightingService(transportFactory: { _ in (transport, true) }, clock: { now }, wait: { now += $0 })
+        service.setDevice("635:USB:2", wireless: true)
+        var settings = LightingSettings()
+        settings.managed = true
+        settings.mode = .candle
+        settings.brightness = 180
+        service.update(settings)
+        service.flushForTesting()
+
+        // Apply and run one animated frame.
+        let postApply = try XCTUnwrap(service.stepForTesting())
+        now += postApply + 0.001
+        XCTAssertNotNil(service.stepForTesting())
+
+        // Advance past the idle timeout with no keys pressed: timer stops and no more packets go out.
+        now += LightingService.wirelessCandleIdleSeconds + 1
+        let countBeforeIdle = transport.exchanged.count
+        XCTAssertNil(service.stepForTesting(), "Wireless candle must stop ticking once idle")
+        XCTAssertEqual(transport.exchanged.count, countBeforeIdle)
+
+        // Pressing a key wakes the candle immediately.
+        service.keysChanged(anyHeld: true)
+        service.flushForTesting()
+        XCTAssertNotNil(service.scheduledDelay, "A key press must resume paused wireless candle")
+        now += (service.scheduledDelay ?? 0) + 0.001
+        XCTAssertNotNil(service.stepForTesting())
+    }
+
+    func testWirelessSleepStatus04BacksOffWithoutReopeningReceiverAndWakesOnKeyPress() throws {
+        var now = 10.0
+        var openCount = 0
+        let transport = RecordingTransport()
+        let service = LightingService(
+            transportFactory: { _ in
+                openCount += 1
+                return (transport, true)
+            },
+            clock: { now },
+            wait: { now += $0 }
+        )
+        service.setDevice("635:USB:2", wireless: true)
+        var settings = LightingSettings()
+        settings.managed = true
+        settings.mode = .candle
+        settings.brightness = 180
+        service.update(settings)
+        service.flushForTesting()
+
+        let postApply = try XCTUnwrap(service.stepForTesting())
+        XCTAssertEqual(openCount, 1)
+
+        // Keyboard enters sleep (answers status 0x04 while the USB dongle remains attached).
+        transport.replyStatus = 0x04
+        now += postApply + 0.001
+        let b1 = try XCTUnwrap(service.stepForTesting())
+        XCTAssertEqual(b1, 1.0, accuracy: 0.001)
+        now += b1 + 0.001
+        let b2 = try XCTUnwrap(service.stepForTesting())
+        XCTAssertEqual(b2, 2.0, accuracy: 0.001)
+        now += b2 + 0.001
+        let b3 = try XCTUnwrap(service.stepForTesting())
+        XCTAssertEqual(b3, 4.0, accuracy: 0.001)
+        XCTAssertEqual(openCount, 1, "Status 0x04 should not tear down and reopen the USB receiver")
+
+        // User presses a key: retry is pulled forward immediately, and mode re-applies cleanly once awake.
+        transport.replyStatus = 2
+        service.keysChanged(anyHeld: true)
+        service.flushForTesting()
+        let wakeRetry = try XCTUnwrap(service.scheduledDelay)
+        XCTAssertEqual(wakeRetry, LightingService.wirelessCandleMinGap, accuracy: 0.001)
+
+        transport.exchanged.removeAll()
+        now += wakeRetry + 0.001
+        _ = service.stepForTesting()
+        XCTAssertEqual(openCount, 1)
+        let applied = transport.exchanged.prefix(2).map { Array($0[6...10]) }
+        XCTAssertEqual(applied, [[0x0F, 0x02, 1, 5, 1], [0x0F, 0x04, 1, 5, 180]])
+    }
+
+    func testExchangeWaitsSettleWindowAfterUnconfirmedWirelessWrite() throws {
+        var now = 10.0
+        var waits: [TimeInterval] = []
+        let transport = RecordingTransport()
+        let service = LightingService(
+            transportFactory: { _ in (transport, true) },
+            clock: { now },
+            wait: { duration in
+                waits.append(duration)
+                now += duration
+            }
+        )
+        service.setDevice("635:USB:2", wireless: true)
+        var settings = LightingSettings()
+        settings.managed = true
+        settings.mode = .reactive
+        settings.brightness = 180
+        settings.idleFraction = 0
+        service.update(settings)
+        service.flushForTesting()
+        _ = service.stepForTesting()
+
+        // Trigger one fire-and-forget reactive brightness write.
+        service.keysChanged(anyHeld: true)
+        service.flushForTesting()
+        now += 0.04
+        _ = service.stepForTesting()
+        XCTAssertFalse(transport.sent.isEmpty)
+
+        // Immediately proxy a battery read 10 ms later: must wait the remaining settle window.
+        now += 0.01
+        waits.removeAll()
+        _ = try service.exchange(RazerCommand.battery.packet(transaction: 0x9F))
+        XCTAssertEqual(waits.count, 1)
+        XCTAssertEqual(waits[0], 0.12, accuracy: 0.002)
+
+        // A second immediate proxied read needs no extra settle wait.
+        waits.removeAll()
+        _ = try service.exchange(RazerCommand.charging.packet(transaction: 0x9F))
+        XCTAssertTrue(waits.isEmpty)
     }
 
     func testWirelessReactiveSleepsAtFullAndLandsOnExactEndpoints() {
@@ -513,7 +673,8 @@ final class LightingServiceTests: XCTestCase {
         let transport = RecordingTransport()
         let service = LightingService(
             transportFactory: { _ in (transport, true) },
-            clock: { now }
+            clock: { now },
+            wait: { now += $0 }
         )
         service.setDevice("635:USB:2", wireless: true)
         var settings = LightingSettings()
@@ -576,7 +737,8 @@ final class LightingServiceTests: XCTestCase {
                 openCount += 1
                 return (transport, true)
             },
-            clock: { now }
+            clock: { now },
+            wait: { now += $0 }
         )
         service.setDevice("635:USB:2", wireless: true)
         var settings = LightingSettings()
@@ -590,8 +752,8 @@ final class LightingServiceTests: XCTestCase {
         _ = service.stepForTesting()
         XCTAssertEqual(openCount, 1)
 
-        // Simulate transient USB/HID transport error on animation writes.
-        transport.failSendError = RazerError.transport("HID operation failed: 0xE00002D6")
+        // Simulate transient USB/HID transport error on confirmed animation writes.
+        transport.failExchangeError = RazerError.transport("HID operation failed: 0xE00002D6")
         now += 0.2
         let firstBackoff = service.stepForTesting() ?? 0
         XCTAssertGreaterThanOrEqual(firstBackoff, 0.5, "Transient transport error must back off beyond frameInterval")
@@ -605,11 +767,11 @@ final class LightingServiceTests: XCTestCase {
         let thirdBackoff = service.stepForTesting() ?? 0
         XCTAssertGreaterThanOrEqual(thirdBackoff, 2.0)
 
-        // Recover: clearing the error reopens the transport cleanly and resumes normal wireless pacing.
-        transport.failSendError = nil
+        // Recover: clearing the error reopens the transport cleanly and resumes wireless candle pacing.
+        transport.failExchangeError = nil
         now += thirdBackoff + 0.1
         let recoveredDelay = service.stepForTesting()
         XCTAssertEqual(openCount, 2)
-        XCTAssertEqual(recoveredDelay ?? 0, 1.0 / 30.0, accuracy: 0.001)
+        XCTAssertEqual(recoveredDelay ?? 0, LightingService.wirelessCandleMinGap, accuracy: 0.001)
     }
 }

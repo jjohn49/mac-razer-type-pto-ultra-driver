@@ -36,6 +36,7 @@ public final class LightingService {
     private let queue = DispatchQueue(label: "local.protypeultra.lighting", qos: .userInteractive)
     private let transportFactory: TransportFactory
     private let clock: () -> Double
+    private let wait: (TimeInterval) -> Void
     private var timer: DispatchSourceTimer?
     private let availability = OSAllocatedUnfairLock(initialState: false)
     private var transport: ReportTransport? { didSet { updateAvailability() } }
@@ -47,7 +48,10 @@ public final class LightingService {
     private var lastOpenAttempt = -10.0
     private var lastWritten = -1
     private var lastWriteTime = -10.0
+    private var lastUnconfirmedWriteTime = -10.0
     private var lastActivity = -1000.0
+    private var candleActivity = -1000.0
+    private var candlePausedForIdle = false
     private var keysHeld = false
     private var lastTick = 0.0
     private var consecutiveFailures = 0
@@ -63,11 +67,18 @@ public final class LightingService {
     private var nextFlameChange = 0.0
     private var phases = (0..<3).map { _ in Double.random(in: 0..<(2 * .pi)) }
 
-    /// Animation frames are fire-and-forget writes with no reply to wait for. They run at
-    /// 30 Hz over USB and the HyperSpeed receiver alike, as before the security rework:
-    /// 15 Hz made a reactive fade's dim end visibly step, and 8 Hz did the same to candle.
-    /// Every change goes out; skipping small steps made a fade stall and then snap off.
-    private let frameInterval = 1.0 / 30
+    /// Short bursts (reactive rises/fades) and wired animations run at 30 Hz fire-and-forget
+    /// so dim fade ends step down one level at a time. Continuous wireless candle cannot run
+    /// unacknowledged at 30 Hz: the 2.4 GHz receiver needs ~120 ms per control command, and
+    /// sustained fire-and-forget flooding wedges the keyboard until power-cycled. Wireless
+    /// candle instead uses confirmed writes paced around 6 Hz with a quiet RF gap between
+    /// commands, and pauses once idle so the keyboard can sleep cleanly.
+    private static let burstFrameInterval = 1.0 / 30
+    internal static let wirelessCandleInterval = 1.0 / 6
+    internal static let wirelessCandleMinGap = 0.04
+    internal static let wirelessCandleIdleSeconds = 300.0
+    private static let wirelessSettleInterval = 0.13
+    private static let wiredSettleInterval = 0.08
     /// How long reactive lighting stays full after the last key goes down or up. Longer
     /// than the ordinary gaps between keystrokes, so the light holds steady while you
     /// type and fades only once you pause.
@@ -77,6 +88,8 @@ public final class LightingService {
     /// keeps the steps even from dim to bright.
     private static let gamma = 2.2
 
+    private var isWirelessCandle: Bool { wireless && settings.mode == .candle }
+    private var frameInterval: Double { isWirelessCandle ? Self.wirelessCandleInterval : Self.burstFrameInterval }
     private var now: Double { clock() }
 
     public init(
@@ -84,10 +97,12 @@ public final class LightingService {
             let transport = try HIDTransport(deviceID: deviceID)
             return (transport, transport.wireless)
         },
-        clock: @escaping () -> Double = { ProcessInfo.processInfo.systemUptime }
+        clock: @escaping () -> Double = { ProcessInfo.processInfo.systemUptime },
+        wait: @escaping (TimeInterval) -> Void = Thread.sleep
     ) {
         self.transportFactory = transportFactory
         self.clock = clock
+        self.wait = wait
     }
 
     public func start() {
@@ -111,6 +126,7 @@ public final class LightingService {
             resetTransport()
             keysHeld = false
             lastActivity = -1000
+            candleActivity = now
             scheduleTick()
         }
     }
@@ -123,22 +139,50 @@ public final class LightingService {
                 (next.mode == .staticWhite && (next.brightness == 0) != (settings.brightness == 0)) {
                 applied = false
             }
+            if next.mode == .candle {
+                candleActivity = now
+                candlePausedForIdle = false
+            }
             settings = next
             scheduleTick()
         }
     }
 
     /// Reactive lighting stays full while you type and fades once no key has gone down
-    /// or up for `typingHold`.
+    /// or up for `typingHold`. Wireless candle pauses after idle and wakes on the next key.
     public func keysChanged(anyHeld: Bool) {
         queue.async { [self] in
             let wasHeld = keysHeld
             keysHeld = anyHeld
             lastActivity = now
-            guard settings.mode == .reactive, settings.managed, deviceID != nil else { return }
-            let action = reactToKeys(anyHeld: anyHeld, wasHeld: wasHeld)
-            HelperLog.trace.debug("key t=\(self.now, format: .fixed(precision: 3)) held=\(anyHeld ? 1 : 0) level=\(self.level, format: .fixed(precision: 3)) written=\(self.lastWritten) sinceWrite=\(self.now - self.lastWriteTime, format: .fixed(precision: 3)) -> \(action, privacy: .public) next=\(self.scheduledDelay ?? -1, format: .fixed(precision: 3))")
+            candleActivity = now
+            guard settings.managed, deviceID != nil else { return }
+            switch settings.mode {
+            case .reactive:
+                let action = reactToKeys(anyHeld: anyHeld, wasHeld: wasHeld)
+                HelperLog.trace.debug("key t=\(self.now, format: .fixed(precision: 3)) held=\(anyHeld ? 1 : 0) level=\(self.level, format: .fixed(precision: 3)) written=\(self.lastWritten) sinceWrite=\(self.now - self.lastWriteTime, format: .fixed(precision: 3)) -> \(action, privacy: .public) next=\(self.scheduledDelay ?? -1, format: .fixed(precision: 3))")
+            case .candle where wireless:
+                if let action = wakeWirelessCandle() {
+                    HelperLog.trace.debug("key t=\(self.now, format: .fixed(precision: 3)) candle -> \(action, privacy: .public) next=\(self.scheduledDelay ?? -1, format: .fixed(precision: 3))")
+                }
+            default:
+                break
+            }
         }
+    }
+
+    private func wakeWirelessCandle() -> String? {
+        if candlePausedForIdle || scheduledDelay == nil {
+            candlePausedForIdle = false
+            lastTick = 0
+            scheduleTick(after: frameWait(now) ?? 0)
+            return "resume candle"
+        }
+        if (!applied || consecutiveFailures > 0), (scheduledDelay ?? .infinity) > Self.wirelessCandleMinGap {
+            scheduleTick(after: Self.wirelessCandleMinGap)
+            return "retry candle"
+        }
+        return nil
     }
 
     /// Schedules the frame a key change calls for. Returns what it did, for the trace.
@@ -189,6 +233,7 @@ public final class LightingService {
             resetTransport()
             keysHeld = false
             lastActivity = -1000
+            candleActivity = now
             scheduleTick()
         }
     }
@@ -199,6 +244,9 @@ public final class LightingService {
     public func exchange(_ packet: [UInt8]) throws -> [UInt8] {
         try queue.sync {
             guard let transport = try openIfNeeded() else { throw RazerError.unavailable("No configuration interface. Connect the USB cable or receiver.") }
+            // Wait for any recent fire-and-forget SET_REPORT to clear the receiver before
+            // starting a synchronous SET_REPORT/GET_REPORT exchange.
+            settleUnconfirmedWrite()
             // The animation stood still while this held the queue (about 120 ms per command
             // over the receiver). It resumes a frame later, from where it stopped, rather
             // than writing at once or jumping by the whole stall.
@@ -210,8 +258,13 @@ public final class LightingService {
             let command = packet.count >= 8 ? String(format: "%02X:%02X", packet[6], packet[7]) : "?"
             do {
                 let response = try transport.exchange(packet)
+                lastUnconfirmedWriteTime = -10
                 consecutiveFailures = 0
-                HelperLog.trace.debug("proxy t=\(started, format: .fixed(precision: 3)) cmd=\(command, privacy: .public) took=\((self.now - started) * 1000, format: .fixed(precision: 1))ms ok")
+                let status = response.first ?? 0
+                if status != 2 {
+                    HelperLog.lighting.warning("Proxied command \(command, privacy: .public) returned status 0x\(String(format: "%02X", status), privacy: .public)")
+                }
+                HelperLog.trace.debug("proxy t=\(started, format: .fixed(precision: 3)) cmd=\(command, privacy: .public) status=0x\(String(format: "%02X", status), privacy: .public) took=\((self.now - started) * 1000, format: .fixed(precision: 1))ms")
                 return response
             } catch {
                 HelperLog.trace.debug("proxy t=\(started, format: .fixed(precision: 3)) cmd=\(command, privacy: .public) took=\((self.now - started) * 1000, format: .fixed(precision: 1))ms FAILED")
@@ -246,8 +299,18 @@ public final class LightingService {
         applied = false
         lastWritten = -1
         lastOpenAttempt = -10
+        lastUnconfirmedWriteTime = -10
+        candlePausedForIdle = false
         lastTick = 0
         consecutiveFailures = 0
+    }
+
+    private func settleUnconfirmedWrite() {
+        let window = wireless ? Self.wirelessSettleInterval : Self.wiredSettleInterval
+        let elapsed = now - lastUnconfirmedWriteTime
+        if elapsed < window {
+            wait(window - elapsed)
+        }
     }
 
     private func scheduleTick(after delay: Double = 0) {
@@ -270,7 +333,7 @@ public final class LightingService {
         do {
             let opened = try transportFactory(deviceID)
             transport = opened.transport
-            session = RazerSession(transport: opened.transport, wireless: opened.wireless)
+            session = RazerSession(transport: opened.transport, wireless: opened.wireless, wait: wait)
             applied = false
             lastWritten = -1
             consecutiveFailures = 0
@@ -292,6 +355,20 @@ public final class LightingService {
             applied = false
             consecutiveFailures = 0
             return 2.0
+        }
+        if case RazerError.deviceStatus(0x04) = error, wireless {
+            consecutiveFailures += 1
+            if consecutiveFailures >= Self.maxTransportFailuresBeforeDrop {
+                // The wireless keyboard went to sleep or turned off while the USB receiver
+                // stayed attached. Mark mode unapplied so it re-applies cleanly once awake,
+                // without tearing down the receiver handle or hammering the RF link.
+                applied = false
+            }
+            let backoff = min(10.0, 1.0 * pow(2.0, Double(min(consecutiveFailures - 1, 4))))
+            if consecutiveFailures <= 3 {
+                HelperLog.lighting.info("Wireless keyboard unreachable for \(context, privacy: .public) (status 0x04); backing off \(backoff, format: .fixed(precision: 1))s")
+            }
+            return backoff
         }
         consecutiveFailures += 1
         if consecutiveFailures >= Self.maxTransportFailuresBeforeDrop {
@@ -367,6 +444,16 @@ public final class LightingService {
                 scheduleTick(after: delay)
             }
         case .candle:
+            if wireless && !keysHeld && now - candleActivity >= Self.wirelessCandleIdleSeconds {
+                lastTick = 0
+                if !candlePausedForIdle {
+                    candlePausedForIdle = true
+                    HelperLog.lighting.info("Pausing wireless candle after \(Int(Self.wirelessCandleIdleSeconds))s idle")
+                }
+                frameNote = .unchanged
+                return
+            }
+            candlePausedForIdle = false
             if let wait = frameWait(now) {
                 frameNote = .throttled(wait)
                 scheduleTick(after: wait)
@@ -381,9 +468,15 @@ public final class LightingService {
             let flame = 0.55 * waves + 0.45 * flameWalk          // −1 … 1
             let depth = settings.flicker * 0.6                    // how far below full it dips
             level = 1 - depth * (0.5 + 0.5 * flame)
-            switch write(level, session, now: now) {
+            let interval = frameInterval
+            switch write(level, session, now: now, confirmed: wireless) {
             case .ok:
-                scheduleTick(after: frameInterval)
+                if wireless {
+                    let took = max(0, clock() - now)
+                    scheduleTick(after: max(Self.wirelessCandleMinGap, interval - took))
+                } else {
+                    scheduleTick(after: interval)
+                }
             case .throttled(let delay), .failed(let delay):
                 scheduleTick(after: delay)
             }
@@ -397,6 +490,7 @@ public final class LightingService {
 
     private func applyMode(_ session: RazerSession) -> Double? {
         do {
+            settleUnconfirmedWrite()
             switch settings.mode {
             case .staticWhite:
                 _ = try session.perform(.effect(settings.brightness == 0 ? .off : .staticWhite))
@@ -407,8 +501,9 @@ public final class LightingService {
             level = settings.mode == .reactive && !keysHeld && now - lastActivity >= Self.typingHold ? settings.idleFraction : 1
             let initial = rawBrightness(level)
             _ = try session.perform(.brightness(UInt8(initial)))
+            lastUnconfirmedWriteTime = -10
             lastWritten = initial
-            lastWriteTime = now
+            lastWriteTime = clock()
             lastTick = 0
             flameWalk = 0; flameTarget = 0; nextFlameChange = 0
             consecutiveFailures = 0
@@ -425,28 +520,38 @@ public final class LightingService {
         return Int((Double(settings.brightness) * pow(clamped, Self.gamma)).rounded())
     }
 
-    /// How long until a frame may go out, or nil if it may now. Frames stay most of an
-    /// interval apart on the wire, including after a proxied read.
+    /// How long until a frame may go out, or nil if it may now. Frames stay paced on
+    /// the wire, including after a proxied read.
     private func frameWait(_ now: Double) -> Double? {
         let elapsed = now - lastWriteTime
+        if isWirelessCandle {
+            return elapsed < Self.wirelessCandleMinGap * 0.9 ? max(0.005, Self.wirelessCandleMinGap - elapsed) : nil
+        }
         return elapsed < frameInterval * 0.9 ? max(0.005, frameInterval - elapsed) : nil
     }
 
     private func write(_ fraction: Double, _ session: RazerSession, now: Double, confirmed: Bool = false) -> WriteOutcome {
         let raw = rawBrightness(fraction)
         if raw == lastWritten { frameNote = .unchanged; return .ok }
-        if !confirmed, let wait = frameWait(now) {
+        if !confirmed || isWirelessCandle, let wait = frameWait(now) {
             frameNote = .throttled(wait)
             return .throttled(wait)
         }
         do {
             let command = RazerCommand.brightness(UInt8(raw))
+            if confirmed { settleUnconfirmedWrite() }
             let started = clock()
-            if confirmed { _ = try session.perform(command) }
-            else { try session.send(command) }
-            frameNote = .sent(raw, took: clock() - started)
+            if confirmed {
+                _ = try session.perform(command)
+                lastUnconfirmedWriteTime = -10
+            } else {
+                try session.send(command)
+                lastUnconfirmedWriteTime = clock()
+            }
+            let finished = clock()
+            frameNote = .sent(raw, took: finished - started)
             lastWritten = raw
-            lastWriteTime = now
+            lastWriteTime = finished
             consecutiveFailures = 0
             return .ok
         } catch {
