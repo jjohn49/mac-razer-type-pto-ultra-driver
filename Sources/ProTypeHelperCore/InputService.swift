@@ -329,7 +329,9 @@ public final class InputService {
 
     private func updateActivityWatch() {
         let awaitingCapture = configuration.enabled && !emergency && ready && !captureDenied
-        let wanted = configuration.settings.lighting.managed && configuration.settings.lighting.mode == .reactive && !capturing && !awaitingCapture
+        let mode = configuration.settings.lighting.mode
+        let needsActivity = mode == .reactive || (mode == .candle && lightingDeviceID.map(HIDDevices.isReceiver) == true)
+        let wanted = configuration.settings.lighting.managed && needsActivity && !capturing && !awaitingCapture
         let target = wanted ? lightingDeviceID : nil
         guard target != watchedDeviceID || (target != nil && watchers.isEmpty && now - lastWatchDiscovery > 5) else { return }
         closeActivityWatch()
@@ -337,7 +339,7 @@ public final class InputService {
         guard let target else { return }
         lastWatchDiscovery = now
         let interfaces = HIDDevices.inputInterfaces(for: target)
-        defer { HelperLog.lighting.info("Reactive key watch on \(target, privacy: .public): opened \(self.watchers.count) of \(interfaces.count) input interfaces") }
+        defer { HelperLog.lighting.info("Lighting key watch on \(target, privacy: .public): opened \(self.watchers.count) of \(interfaces.count) input interfaces") }
         for d in interfaces where IOHIDDeviceOpen(d, 0) == kIOReturnSuccess {
             watchers.append(d)
             let context = Unmanaged.passUnretained(self).toOpaque()
